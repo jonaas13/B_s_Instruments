@@ -6,10 +6,13 @@ api-version: '26.2'
 commands:
   instrument:
     description: Manage instruments
-    usage: /instrument <get <name>|song <name>|songs [all]|director|accept|stop|all|mute [true|false]>
+    usage: /instrument <get <name>|song <name>|songs [all]|director|accept|stop|all|mute [true|false]|reload>
     aliases: [instruments, inst]
 
 permissions:
+  minearchyinstruments.instrument.reload:
+    description: Allows reloading configuration, MIDI songs and song recipes using /instrument reload
+    default: op
   minearchyinstruments.instrument.get:
     description: Allows the player to use /instrument get
     default: op
@@ -17,8 +20,11 @@ permissions:
     description: Allows the player to use /instrument all
     default: op
   minearchyinstruments.instrument.song:
-    description: Allows the player to receive sheet music using /instrument song and unlock every song using /instrument songs all
-    default: op
+    description: Allows the player to receive sheet music using /instrument song
+    default: false
+  minearchyinstruments.instrument.songs.all:
+    description: Allows the player to unlock every song using /instrument songs all
+    default: false
   minearchyinstruments.instrument.songbook:
     description: Allows the player to open their unlocked song book using /instrument songs
     default: true

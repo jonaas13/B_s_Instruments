@@ -50,6 +50,11 @@ public final class BSRecipe {
         RECIPE_KEYS.add(key);
     }
 
+    public static void unregister(NamespacedKey key) {
+        Bukkit.removeRecipe(key);
+        RECIPE_KEYS.remove(key);
+    }
+
     public static void unregisterAll() {
         // Paper can reload recipe data on every removal. Leave server recipes alone
         // during shutdown; only a plugin disable on a running server needs removal.
@@ -59,6 +64,14 @@ public final class BSRecipe {
             }
         }
         RECIPE_KEYS.clear();
+    }
+
+    public static void unregisterSongRecipes() {
+        RECIPE_KEYS.removeIf(key -> {
+            if (!key.getKey().startsWith("song_recipe_")) return false;
+            Bukkit.removeRecipe(key);
+            return true;
+        });
     }
 
     private static String recipeRow(Material[] ingredients, int startIndex) {

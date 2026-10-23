@@ -25,13 +25,32 @@ public class CommandManager implements CommandExecutor, TabExecutor {
     private static final String PERMISSION_GET = "minearchyinstruments.instrument.get";
     private static final String PERMISSION_ALL = "minearchyinstruments.instrument.all";
     private static final String PERMISSION_SONG = "minearchyinstruments.instrument.song";
+    private static final String PERMISSION_SONGS_ALL = "minearchyinstruments.instrument.songs.all";
     private static final String PERMISSION_SONGBOOK = "minearchyinstruments.instrument.songbook";
     private static final String PERMISSION_DIRECTOR = "minearchyinstruments.instrument.director";
     private static final String PERMISSION_MUTE = "minearchyinstruments.instrument.mute";
+    private static final String PERMISSION_RELOAD = "minearchyinstruments.instrument.reload";
     private static final List<String> MUTE_OPTIONS = List.of("true", "false");
 
     @Override
     public boolean onCommand(@NotNull CommandSender commandSender, @NotNull Command command, @NotNull String s, @NotNull String @NotNull [] strings) {
+        if (strings.length > 0 && strings[0].equalsIgnoreCase("reload")) {
+            if (!hasPermission(commandSender, PERMISSION_RELOAD)) return true;
+            if (strings.length != 1) return false;
+            BSInstruments plugin = BSInstruments.getInstance();
+            commandSender.sendMessage("§eReloading configuration, MIDI songs and recipes. Large libraries may take a minute.");
+            plugin.reloadSongs().whenComplete((loaded, failure) -> {
+                if (!plugin.isEnabled()) return;
+                if (failure != null) {
+                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Configuration/song reload failed", failure);
+                    commandSender.sendMessage("§cSong reload failed. Check the console for details.");
+                } else {
+                    commandSender.sendMessage("§aReloaded §e" + loaded + "§a MIDI song(s) and refreshed song recipes. Check the console for skipped files.");
+                }
+            });
+            return true;
+        }
+
         if (!(commandSender instanceof Player player)) {
             BSInstruments.getInstance().getLogger().warning("This command can only be used by players!");
             return true;
@@ -49,7 +68,7 @@ public class CommandManager implements CommandExecutor, TabExecutor {
 
         if (subcommand.equals("songs")) {
             if (strings.length >= 2 && strings[1].equalsIgnoreCase("all")) {
-                if (!hasPermission(player, PERMISSION_SONG)) return true;
+                if (!hasPermission(player, PERMISSION_SONGS_ALL)) return true;
                 int unlocked = AllSongs.unlockAllSongs(player);
                 player.sendMessage("§aUnlocked §e" + unlocked + "§a new song(s) in your song book.");
             } else {
@@ -98,7 +117,7 @@ public class CommandManager implements CommandExecutor, TabExecutor {
         return false;
     }
 
-    private boolean hasPermission(Player player, String permission) {
+    private boolean hasPermission(CommandSender player, String permission) {
         if (player.hasPermission(permission)) return true;
         player.sendMessage("§cYou don't have permission to use this command!");
         return false;
@@ -146,7 +165,10 @@ public class CommandManager implements CommandExecutor, TabExecutor {
 
     @Override
     public @Nullable List<String> onTabComplete(@NotNull CommandSender commandSender, @NotNull Command command, @NotNull String s, @NotNull String @NotNull [] strings) {
-        if (!(commandSender instanceof Player player)) return List.of();
+        if (!(commandSender instanceof Player player)) {
+            return strings.length == 1 && commandSender.hasPermission(PERMISSION_RELOAD)
+                    ? filterCompletions(List.of("reload"), strings[0]) : List.of();
+        }
 
         if (strings.length == 1) {
             List<String> completions = new ArrayList<>();
@@ -154,11 +176,12 @@ public class CommandManager implements CommandExecutor, TabExecutor {
             if (player.hasPermission(PERMISSION_GET)) completions.add("get");
             if (player.hasPermission(PERMISSION_DIRECTOR)) completions.add("director");
             if (player.hasPermission(PERMISSION_SONG)) completions.add("song");
-            if (player.hasPermission(PERMISSION_SONGBOOK) || player.hasPermission(PERMISSION_SONG))
+            if (player.hasPermission(PERMISSION_SONGBOOK) || player.hasPermission(PERMISSION_SONGS_ALL))
                 completions.add("songs");
             completions.add("stop");
             if (player.hasPermission(PERMISSION_ALL)) completions.add("all");
             if (player.hasPermission(PERMISSION_MUTE)) completions.add("mute");
+            if (player.hasPermission(PERMISSION_RELOAD)) completions.add("reload");
             return filterCompletions(completions, strings[0]);
         }
 
@@ -176,7 +199,7 @@ public class CommandManager implements CommandExecutor, TabExecutor {
 
         if (strings.length == 2
                 && strings[0].equalsIgnoreCase("songs")
-                && player.hasPermission(PERMISSION_SONG)) {
+                && player.hasPermission(PERMISSION_SONGS_ALL)) {
             return filterCompletions(List.of("all"), strings[1]);
         }
 

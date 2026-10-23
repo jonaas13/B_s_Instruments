@@ -15,28 +15,28 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 
 final class MidiSongImporter {
     private static final int DEFAULT_TEMPO_MPQ = 500_000;
     private static final int MINECRAFT_TICKS_PER_SECOND = 20;
-    private static final int MAX_NOTES_PER_LAYER_TICK = 4;
     private static final int MAX_RAW_NOTE_EVENTS_PER_SONG = 25_000;
     private static final int MAX_SOURCE_LAYERS_PER_SONG = 32;
-    private static final int MAX_PERFORMANCE_LAYERS_PER_SONG = 8;
+    private static final int MAX_NOTES_PER_SONG_TICK = 256;
     private static final int PERCUSSION_CHANNEL = 9;
-    private static final int MIN_PLAYABLE_MIDI_NOTE = 53;
-    private static final int MAX_PLAYABLE_MIDI_NOTE = 78;
     private static final int CENTER_PLAYABLE_MIDI_NOTE = 66;
 
     private MidiSongImporter() {
     }
 
     static Song importSong(String title, InputStream inputStream)
+            throws IOException, InvalidMidiDataException {
+        return importSong(title, inputStream, true);
+    }
+
+    static Song importSong(String title, InputStream inputStream, boolean addPercussion)
             throws IOException, InvalidMidiDataException {
         Sequence sequence;
         try (BufferedInputStream bufferedInputStream = new BufferedInputStream(inputStream)) {
@@ -46,19 +46,16 @@ final class MidiSongImporter {
         List<TempoChange> tempoChanges = readTempoChanges(sequence);
         Map<LayerKey, List<Song.SongNoteEvent>> eventsByLayer = new HashMap<>();
         int durationTicks = Math.max(1, toMinecraftTick(sequence.getTickLength(), sequence, tempoChanges) + 1);
-        int[] rawNoteEventCount = {0};
-
-        Track[] tracks = sequence.getTracks();
-        for (int trackIndex = 0; trackIndex < tracks.length; trackIndex++) {
-            readTrack(sequence, tempoChanges, tracks[trackIndex], trackIndex, eventsByLayer, rawNoteEventCount);
-        }
+        List<Song.SongNoteEvent> rhythmCandidates = new ArrayList<>();
+        boolean hasOriginalPercussion = readTracks(sequence, tempoChanges, eventsByLayer, rhythmCandidates);
 
         List<SourceLayer> sourceLayers = buildSourceLayers(eventsByLayer);
         List<Song.SongLayer> layers = buildPerformanceLayers(sourceLayers);
         if (layers.isEmpty()) {
             throw new InvalidMidiDataException("MIDI file has no playable note events");
         }
-        layers = withPercussionFallback(layers);
+        validatePerformanceDensity(layers);
+        if (addPercussion && !hasOriginalPercussion) layers = withPercussionFallback(layers, rhythmCandidates);
 
         return new Song(title, layers, durationTicks);
     }
@@ -76,53 +73,95 @@ final class MidiSongImporter {
         return titleWords.isEmpty() ? "Untitled MIDI" : String.join(" ", titleWords);
     }
 
-    private static void readTrack(
+    private static boolean readTracks(
             Sequence sequence,
             List<TempoChange> tempoChanges,
-            Track track,
-            int trackIndex,
             Map<LayerKey, List<Song.SongNoteEvent>> eventsByLayer,
-            int[] rawNoteEventCount
-    ) {
-        int[] programsByChannel = new int[16];
-        String trackName = "Track " + (trackIndex + 1);
-
-        for (int eventIndex = 0; eventIndex < track.size(); eventIndex++) {
-            MidiEvent event = track.get(eventIndex);
-            MidiMessage message = event.getMessage();
-            if (message instanceof MetaMessage metaMessage && metaMessage.getType() == 0x03) {
-                trackName = new String(metaMessage.getData()).trim();
-                if (trackName.isBlank()) trackName = "Track " + (trackIndex + 1);
-                continue;
+            List<Song.SongNoteEvent> rhythmCandidates
+    ) throws InvalidMidiDataException {
+        MidiFluteArticulation articulation = new MidiFluteArticulation(sequence);
+        MidiChannelState[] channels = new MidiChannelState[16];
+        java.util.Arrays.setAll(channels, ignored -> new MidiChannelState());
+        Track[] tracks = sequence.getTracks();
+        String[] trackNames = new String[tracks.length];
+        List<TrackEvent> orderedEvents = new ArrayList<>();
+        for (int trackIndex = 0; trackIndex < tracks.length; trackIndex++) {
+            trackNames[trackIndex] = "Track " + (trackIndex + 1);
+            Track track = tracks[trackIndex];
+            for (int i = 0; i < track.size(); i++) {
+                MidiEvent event = track.get(i);
+                if (event.getMessage() instanceof MetaMessage meta && meta.getType() == 0x03) {
+                    String name = new String(meta.getData(), java.nio.charset.StandardCharsets.UTF_8).trim();
+                    if (!name.isBlank()) trackNames[trackIndex] = name;
+                }
+                if (event.getMessage() instanceof ShortMessage
+                        || event.getMessage() instanceof MetaMessage meta && meta.getType() == 0x58)
+                    orderedEvents.add(new TrackEvent(trackIndex, event));
             }
-            if (!(message instanceof ShortMessage shortMessage)) continue;
-
-            int channel = shortMessage.getChannel();
-            int command = shortMessage.getCommand();
-            if (command == ShortMessage.PROGRAM_CHANGE) {
-                programsByChannel[channel] = shortMessage.getData1();
-                continue;
-            }
-            if (command == ShortMessage.PITCH_BEND) continue;
-
-            if (command != ShortMessage.NOTE_ON || shortMessage.getData2() <= 0) continue;
-            if (rawNoteEventCount[0] >= MAX_RAW_NOTE_EVENTS_PER_SONG) continue;
-            rawNoteEventCount[0]++;
-
-            int minecraftTick = toMinecraftTick(event.getTick(), sequence, tempoChanges);
-            int program = channel == PERCUSSION_CHANNEL ? 128 : programsByChannel[channel];
-            LayerKey layerKey = new LayerKey(trackIndex, channel, program, trackName);
-            eventsByLayer.computeIfAbsent(layerKey, ignored -> new ArrayList<>())
-                    .add(new Song.SongNoteEvent(
-                            minecraftTick,
-                            shortMessage.getData1(),
-                            shortMessage.getData2(),
-                            0.0
-                    ));
         }
+        // Channel state belongs to the whole sequence, even when controls and notes use different tracks.
+        orderedEvents.sort(Comparator.comparingLong(event -> event.event().getTick()));
+        boolean hasOriginalPercussion = orderedEvents.stream().anyMatch(event ->
+                event.event().getMessage() instanceof ShortMessage message
+                        && message.getChannel() == PERCUSSION_CHANNEL
+                        && message.getCommand() == ShortMessage.NOTE_ON && message.getData2() > 0);
+        int rawNoteEventCount = 0;
+        long meterStart = 0;
+        int beatsPerBar = 4;
+        int denominator = 4;
+        for (TrackEvent source : orderedEvents) {
+            if (source.event().getMessage() instanceof MetaMessage meta) {
+                byte[] data = meta.getData();
+                if (data.length == 4 && (data[0] & 0xff) > 0 && (data[1] & 0xff) <= 7) {
+                    beatsPerBar = data[0] & 0xff;
+                    denominator = 1 << (data[1] & 0xff);
+                    meterStart = source.event().getTick();
+                }
+                continue;
+            }
+            ShortMessage message = (ShortMessage) source.event().getMessage();
+            int channel = message.getChannel();
+            MidiChannelState state = channels[channel];
+            articulation.acceptControl(message);
+            if (state.accept(message)) continue;
+            // Emit only attacks. Note-off, sustain and held notes must never synthesize new attacks.
+            if (message.getCommand() != ShortMessage.NOTE_ON || message.getData2() == 0) continue;
+            if (rawNoteEventCount++ >= MAX_RAW_NOTE_EVENTS_PER_SONG)
+                throw new InvalidMidiDataException("MIDI exceeds " + MAX_RAW_NOTE_EVENTS_PER_SONG
+                        + " note attacks; refusing to truncate the arrangement");
+            int velocity = state.velocity(message.getData2());
+            if (velocity == 0) continue;
+            int program = channel == PERCUSSION_CHANNEL ? 128 : state.program;
+            int tick = toMinecraftTick(source.event().getTick(), sequence, tempoChanges);
+            LayerKey key = new LayerKey(source.trackIndex(), channel, program, trackNames[source.trackIndex()]);
+            double bend = channel == PERCUSSION_CHANNEL ? 0.0 : state.bend();
+            boolean continuation = articulation.continuesHeldNote(source.trackIndex(), channel, program,
+                    source.event(), velocity, bend);
+            eventsByLayer.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new Song.SongNoteEvent(
+                    tick, message.getData1(), velocity, bend, continuation));
+            // Only add rhythm on actual, audible attacks that land on the MIDI beat grid.
+            // SMPTE files do not supply a musical beat grid, so do not guess one.
+            if (channel != PERCUSSION_CHANNEL && sequence.getDivisionType() == Sequence.PPQ) {
+                long beatUnits = (source.event().getTick() - meterStart) * denominator;
+                long unitsPerBeat = sequence.getResolution() * 4L;
+                if (beatUnits % unitsPerBeat == 0) {
+                    long beat = beatUnits / unitsPerBeat;
+                    rhythmCandidates.add(new Song.SongNoteEvent(tick,
+                            beat % beatsPerBar == 0 ? 54 : 70, Math.max(1, Math.round(velocity * 0.45f))));
+                }
+            }
+        }
+        return hasOriginalPercussion;
     }
 
-    private static List<SourceLayer> buildSourceLayers(Map<LayerKey, List<Song.SongNoteEvent>> eventsByLayer) {
+    private record TrackEvent(int trackIndex, MidiEvent event) {
+    }
+
+    private static List<SourceLayer> buildSourceLayers(Map<LayerKey, List<Song.SongNoteEvent>> eventsByLayer)
+            throws InvalidMidiDataException {
+        if (eventsByLayer.size() > MAX_SOURCE_LAYERS_PER_SONG)
+            throw new InvalidMidiDataException("MIDI exceeds " + MAX_SOURCE_LAYERS_PER_SONG
+                    + " instrument parts; refusing to omit parts");
         List<Map.Entry<LayerKey, List<Song.SongNoteEvent>>> entries = new ArrayList<>(eventsByLayer.entrySet());
         entries.sort(Comparator.comparingInt((Map.Entry<LayerKey, List<Song.SongNoteEvent>> entry) -> entry.getKey().trackIndex())
                 .thenComparingInt(entry -> entry.getKey().channel())
@@ -130,13 +169,10 @@ final class MidiSongImporter {
 
         List<SourceLayer> layers = new ArrayList<>();
         for (Map.Entry<LayerKey, List<Song.SongNoteEvent>> entry : entries) {
-            if (layers.size() >= MAX_SOURCE_LAYERS_PER_SONG) break;
-
             boolean percussion = entry.getKey().program() == 128;
-            List<Song.SongNoteEvent> normalizedEvents = normalizeDenseTicks(entry.getValue());
+            List<Song.SongNoteEvent> normalizedEvents = sortedEvents(entry.getValue());
             String preferredInstrumentName = percussion ? "percussion" : mapProgramToInstrumentName(entry.getKey().program());
             if (percussion) normalizedEvents = normalizePercussionEvents(normalizedEvents);
-            else normalizedEvents = transposeLayerIntoPlayableRange(normalizedEvents);
             if (normalizedEvents.isEmpty()) continue;
             layers.add(new SourceLayer(
                     entry.getKey().displayName(),
@@ -158,19 +194,11 @@ final class MidiSongImporter {
 
         layers.addAll(buildPercussionLayers(sourceLayers));
 
-        List<Song.SongNoteEvent> bass = new ArrayList<>(mergeEventsForRole(sourceLayers, "bass-guitar", event -> event.midiNote() <= 64));
-        bass.addAll(mergeEventsForRole(sourceLayers, "didgeridoo", event -> event.midiNote() <= 64));
-        bass = normalizeDenseTicks(bass);
-        if (!bass.isEmpty()) layers.add(new Song.SongLayer("Bass", "bass-guitar", bass));
-
-        List<Song.SongNoteEvent> harmony = buildHarmonyLayer(sourceLayers, leadSourceLayer, lead);
-        if (!harmony.isEmpty()) layers.add(new Song.SongLayer("Harmony", "piano", harmony));
-
-        List<Song.SongNoteEvent> texture = buildTextureLayer(sourceLayers, leadSourceLayer, lead, harmony);
-        if (!texture.isEmpty()) layers.add(new Song.SongLayer("Texture", "pling", texture));
-
-        while (layers.size() > MAX_PERFORMANCE_LAYERS_PER_SONG) {
-            layers.removeLast();
+        // Keep each source part and its mapped instrument, including unisons and quiet accompaniment.
+        for (SourceLayer source : sourceLayers) {
+            if (source == leadSourceLayer || source.preferredInstrumentName().equals("percussion")) continue;
+            String name = source.preferredInstrumentName().equals("bass-guitar") ? "Bass" : source.name();
+            layers.add(new Song.SongLayer(name, source.preferredInstrumentName(), sortedEvents(source.events())));
         }
         return List.copyOf(layers);
     }
@@ -201,7 +229,7 @@ final class MidiSongImporter {
     }
 
     private static void addPercussionLayer(List<Song.SongLayer> layers, String name, List<Song.SongNoteEvent> events) {
-        List<Song.SongNoteEvent> normalizedEvents = normalizeDenseTicks(events);
+        List<Song.SongNoteEvent> normalizedEvents = sortedEvents(events);
         if (normalizedEvents.isEmpty()) return;
         layers.add(new Song.SongLayer(name, "percussion", normalizedEvents));
     }
@@ -251,47 +279,7 @@ final class MidiSongImporter {
     }
 
     private static List<Song.SongNoteEvent> buildLeadLayer(SourceLayer leadSourceLayer) {
-        return normalizeDenseTicks(leadSourceLayer.events());
-    }
-
-    private static List<Song.SongNoteEvent> buildHarmonyLayer(
-            List<SourceLayer> sourceLayers,
-            SourceLayer leadSourceLayer,
-            List<Song.SongNoteEvent> lead
-    ) {
-        Set<LayerNoteKey> leadKeys = layerNoteKeys(lead);
-        List<Song.SongNoteEvent> melodicEvents = mergeMelodicEventsExcept(sourceLayers, leadSourceLayer);
-        Map<Integer, List<Song.SongNoteEvent>> byTick = eventsByTick(melodicEvents);
-        List<Song.SongNoteEvent> harmony = new ArrayList<>();
-        for (int tick : sortedTicks(byTick)) {
-            List<Song.SongNoteEvent> candidates = byTick.get(tick).stream()
-                    .filter(event -> !leadKeys.contains(new LayerNoteKey(event.tick(), event.midiNote())))
-                    .filter(event -> event.midiNote() >= 50)
-                    .sorted(Comparator.comparingInt(Song.SongNoteEvent::velocity).reversed())
-                    .toList();
-            int addedAtTick = 0;
-            for (Song.SongNoteEvent event : candidates) {
-                harmony.add(event);
-                addedAtTick++;
-                if (addedAtTick >= 2) break;
-            }
-        }
-        return normalizeDenseTicks(harmony);
-    }
-
-    private static List<Song.SongNoteEvent> buildTextureLayer(
-            List<SourceLayer> sourceLayers,
-            SourceLayer leadSourceLayer,
-            List<Song.SongNoteEvent> lead,
-            List<Song.SongNoteEvent> harmony
-    ) {
-        Set<LayerNoteKey> usedKeys = layerNoteKeys(lead);
-        usedKeys.addAll(layerNoteKeys(harmony));
-        List<Song.SongNoteEvent> texture = mergeMelodicEventsExcept(sourceLayers, leadSourceLayer).stream()
-                .filter(event -> !usedKeys.contains(new LayerNoteKey(event.tick(), event.midiNote())))
-                .filter(event -> event.velocity() >= 55)
-                .toList();
-        return normalizeDenseTicks(texture);
+        return sortedEvents(leadSourceLayer.events());
     }
 
     private static List<Song.SongNoteEvent> mergeEventsForRole(
@@ -306,106 +294,44 @@ final class MidiSongImporter {
                 if (predicate.test(event)) events.add(event);
             }
         }
-        return normalizeDenseTicks(events);
+        return sortedEvents(events);
     }
 
-    private static List<Song.SongNoteEvent> mergeMelodicEventsExcept(List<SourceLayer> sourceLayers, SourceLayer excludedLayer) {
-        List<Song.SongNoteEvent> events = new ArrayList<>();
-        for (SourceLayer sourceLayer : sourceLayers) {
-            if (sourceLayer == excludedLayer) continue;
-            if (sourceLayer.preferredInstrumentName().equals("percussion")) continue;
-            if (sourceLayer.preferredInstrumentName().equals("bass-guitar")) continue;
-            if (sourceLayer.preferredInstrumentName().equals("didgeridoo")) continue;
-            events.addAll(sourceLayer.events());
-        }
-        return normalizeDenseTicks(events);
-    }
-
-    private static Map<Integer, List<Song.SongNoteEvent>> eventsByTick(List<Song.SongNoteEvent> events) {
-        Map<Integer, List<Song.SongNoteEvent>> byTick = new HashMap<>();
-        for (Song.SongNoteEvent event : events) {
-            byTick.computeIfAbsent(event.tick(), ignored -> new ArrayList<>()).add(event);
-        }
-        return byTick;
-    }
-
-    private static List<Integer> sortedTicks(Map<Integer, List<Song.SongNoteEvent>> byTick) {
-        List<Integer> ticks = new ArrayList<>(byTick.keySet());
-        ticks.sort(Integer::compareTo);
-        return ticks;
-    }
-
-    private static Set<LayerNoteKey> layerNoteKeys(List<Song.SongNoteEvent> events) {
-        Set<LayerNoteKey> keys = new HashSet<>();
-        for (Song.SongNoteEvent event : events) {
-            keys.add(new LayerNoteKey(event.tick(), event.midiNote()));
-        }
-        return keys;
-    }
-
-    private static List<Song.SongLayer> withPercussionFallback(List<Song.SongLayer> layers) {
+    private static List<Song.SongLayer> withPercussionFallback(
+            List<Song.SongLayer> layers, List<Song.SongNoteEvent> candidates) {
+        if (layers.stream().anyMatch(layer -> layer.preferredInstrumentName().equals("percussion"))) return layers;
+        // At most one soft hit per beat, and at least 100 ms apart even in extreme tempo files.
+        Map<Integer, Song.SongNoteEvent> byTick = new java.util.TreeMap<>();
+        Map<Integer, Integer> audibleCounts = new HashMap<>();
         for (Song.SongLayer layer : layers) {
-            if (layer.preferredInstrumentName().equals("percussion")) return layers;
+            for (Song.SongNoteEvent event : layer.events()) audibleCounts.merge(event.tick(), 1, Integer::sum);
         }
-
-        List<Song.SongNoteEvent> sourceEvents = layers.stream()
-                .max(Comparator.comparingInt(layer -> layer.events().size()))
-                .map(Song.SongLayer::events)
-                .orElse(List.of());
-        if (sourceEvents.isEmpty()) return layers;
-
-        Set<Integer> usedTicks = new HashSet<>();
-        List<Song.SongNoteEvent> rhythmEvents = new ArrayList<>();
-        for (Song.SongNoteEvent event : sourceEvents) {
-            if (!usedTicks.add(event.tick())) continue;
-            int drumNote = rhythmEvents.size() % 4 == 0 ? 54 : 62;
-            rhythmEvents.add(new Song.SongNoteEvent(event.tick(), drumNote, Math.max(70, event.velocity())));
-            if (rhythmEvents.size() >= 512) break;
+        for (Song.SongNoteEvent event : candidates) {
+            if (!audibleCounts.containsKey(event.tick()) || audibleCounts.get(event.tick()) >= MAX_NOTES_PER_SONG_TICK) continue;
+            byTick.merge(event.tick(), event, (a, b) -> a.velocity() >= b.velocity() ? a : b);
         }
-        if (rhythmEvents.isEmpty()) return layers;
-
-        List<Song.SongLayer> withFallback = new ArrayList<>(layers);
-        withFallback.add(new Song.SongLayer("Rhythm Fallback", "percussion", rhythmEvents));
-        return List.copyOf(withFallback);
+        List<Song.SongNoteEvent> rhythm = new ArrayList<>();
+        int lastTick = -2;
+        for (Song.SongNoteEvent event : byTick.values()) {
+            if (event.tick() - lastTick < 2) continue;
+            rhythm.add(event);
+            lastTick = event.tick();
+        }
+        if (rhythm.isEmpty()) return layers;
+        List<Song.SongLayer> result = new ArrayList<>(layers);
+        result.add(new Song.SongLayer("Rhythm Fallback", "percussion", rhythm));
+        return List.copyOf(result);
     }
 
-    private static List<Song.SongNoteEvent> transposeLayerIntoPlayableRange(List<Song.SongNoteEvent> events) {
-        if (events.isEmpty()) return events;
-
-        LayerRange sourceRange = fullSourceRange(events);
-        int bestShift = 0;
-        int bestScore = Integer.MAX_VALUE;
-        for (int shift = -72; shift <= 72; shift += 12) {
-            int shiftedLow = sourceRange.min() + shift;
-            int shiftedHigh = sourceRange.max() + shift;
-            int shiftedCenter = sourceRange.center() + shift;
-            int score = Math.abs(shiftedCenter - CENTER_PLAYABLE_MIDI_NOTE);
-            if (shiftedLow < MIN_PLAYABLE_MIDI_NOTE) score += (MIN_PLAYABLE_MIDI_NOTE - shiftedLow) * 100;
-            if (shiftedHigh > MAX_PLAYABLE_MIDI_NOTE) score += (shiftedHigh - MAX_PLAYABLE_MIDI_NOTE) * 100;
-
-            if (score < bestScore) {
-                bestShift = shift;
-                bestScore = score;
+    private static void validatePerformanceDensity(List<Song.SongLayer> layers) throws InvalidMidiDataException {
+        Map<Integer, Integer> counts = new HashMap<>();
+        for (Song.SongLayer layer : layers) {
+            for (Song.SongNoteEvent event : layer.events()) {
+                if (counts.merge(event.tick(), 1, Integer::sum) > MAX_NOTES_PER_SONG_TICK)
+                    throw new InvalidMidiDataException("MIDI exceeds " + MAX_NOTES_PER_SONG_TICK
+                            + " attacks at tick " + event.tick() + "; refusing to simplify its chords");
             }
         }
-
-        List<Song.SongNoteEvent> shiftedEvents = new ArrayList<>();
-        for (Song.SongNoteEvent event : events) {
-            int shiftedMidiNote = event.midiNote() + bestShift;
-            if (!isPlayableMidiNote(shiftedMidiNote)) continue;
-
-            shiftedEvents.add(new Song.SongNoteEvent(
-                    event.tick(),
-                    shiftedMidiNote,
-                    event.velocity(),
-                    event.pitchOffsetSemitones()
-            ));
-        }
-        return List.copyOf(shiftedEvents);
-    }
-
-    private static boolean isPlayableMidiNote(int midiNote) {
-        return midiNote >= MIN_PLAYABLE_MIDI_NOTE && midiNote <= MAX_PLAYABLE_MIDI_NOTE;
     }
 
     private static LayerRange centralSourceRange(List<Song.SongNoteEvent> events) {
@@ -418,18 +344,6 @@ final class MidiSongImporter {
         return new LayerRange(
                 notes.get(lowIndex),
                 notes.get(highIndex),
-                notes.get(notes.size() / 2)
-        );
-    }
-
-    private static LayerRange fullSourceRange(List<Song.SongNoteEvent> events) {
-        List<Integer> notes = events.stream()
-                .map(Song.SongNoteEvent::midiNote)
-                .sorted()
-                .toList();
-        return new LayerRange(
-                notes.getFirst(),
-                notes.getLast(),
                 notes.get(notes.size() / 2)
         );
     }
@@ -457,59 +371,11 @@ final class MidiSongImporter {
         };
     }
 
-    private static List<Song.SongNoteEvent> normalizeDenseTicks(List<Song.SongNoteEvent> events) {
-        Map<Integer, List<Song.SongNoteEvent>> byTick = new HashMap<>();
-        for (Song.SongNoteEvent event : events) {
-            byTick.computeIfAbsent(event.tick(), ignored -> new ArrayList<>()).add(event);
-        }
-
-        List<Song.SongNoteEvent> normalized = new ArrayList<>();
-        List<Integer> ticks = new ArrayList<>(byTick.keySet());
-        ticks.sort(Integer::compareTo);
-        for (int tick : ticks) {
-            List<Song.SongNoteEvent> tickEvents = removeDuplicatePitches(byTick.get(tick));
-            if (tickEvents.size() > MAX_NOTES_PER_LAYER_TICK) tickEvents = keepMostMusicalChordNotes(tickEvents);
-            normalized.addAll(tickEvents);
-        }
-        normalized.sort(Comparator.comparingInt(Song.SongNoteEvent::tick)
-                .thenComparing(Comparator.comparingInt(Song.SongNoteEvent::velocity).reversed())
-                .thenComparingInt(Song.SongNoteEvent::midiNote));
-        return List.copyOf(normalized);
-    }
-
-    private static List<Song.SongNoteEvent> removeDuplicatePitches(List<Song.SongNoteEvent> events) {
+    private static List<Song.SongNoteEvent> sortedEvents(List<Song.SongNoteEvent> events) {
+        // Preserve every attack, including unisons and separate attacks quantized to the same game tick.
         List<Song.SongNoteEvent> sorted = new ArrayList<>(events);
-        sorted.sort(Comparator.comparingInt(Song.SongNoteEvent::velocity).reversed());
-        Set<Integer> usedMidiNotes = new HashSet<>();
-        List<Song.SongNoteEvent> deduplicated = new ArrayList<>();
-        for (Song.SongNoteEvent event : sorted) {
-            if (usedMidiNotes.add(event.midiNote())) deduplicated.add(event);
-        }
-        return deduplicated;
-    }
-
-    private static List<Song.SongNoteEvent> keepMostMusicalChordNotes(List<Song.SongNoteEvent> events) {
-        Song.SongNoteEvent lowest = events.stream().min(Comparator.comparingInt(Song.SongNoteEvent::midiNote)).orElseThrow();
-        Song.SongNoteEvent highest = events.stream().max(Comparator.comparingInt(Song.SongNoteEvent::midiNote)).orElseThrow();
-
-        List<Song.SongNoteEvent> byVelocity = new ArrayList<>(events);
-        byVelocity.sort(Comparator.comparingInt(Song.SongNoteEvent::velocity).reversed());
-
-        List<Song.SongNoteEvent> kept = new ArrayList<>();
-        addIfMissing(kept, lowest);
-        addIfMissing(kept, highest);
-        for (Song.SongNoteEvent event : byVelocity) {
-            addIfMissing(kept, event);
-            if (kept.size() >= MAX_NOTES_PER_LAYER_TICK) break;
-        }
-        return kept;
-    }
-
-    private static void addIfMissing(List<Song.SongNoteEvent> events, Song.SongNoteEvent event) {
-        for (Song.SongNoteEvent existing : events) {
-            if (existing.midiNote() == event.midiNote()) return;
-        }
-        events.add(event);
+        sorted.sort(Comparator.comparingInt(Song.SongNoteEvent::tick));
+        return List.copyOf(sorted);
     }
 
     private static List<TempoChange> readTempoChanges(Sequence sequence) {
@@ -525,24 +391,24 @@ final class MidiSongImporter {
                 byte[] data = metaMessage.getData();
                 if (data.length != 3) continue;
                 int tempoMpq = ((data[0] & 0xFF) << 16) | ((data[1] & 0xFF) << 8) | (data[2] & 0xFF);
-                changes.add(new TempoChange(event.getTick(), tempoMpq, 0));
+                if (tempoMpq > 0) changes.add(new TempoChange(event.getTick(), tempoMpq, 0));
             }
         }
 
         changes.sort(Comparator.comparingLong(TempoChange::midiTick));
         List<TempoChange> normalized = new ArrayList<>();
         long lastMidiTick = 0;
-        long lastMicros = 0;
+        long timeNumerator = 0;
         int lastTempoMpq = DEFAULT_TEMPO_MPQ;
         for (TempoChange change : changes) {
             if (!normalized.isEmpty() && change.midiTick() == lastMidiTick) {
-                normalized.set(normalized.size() - 1, new TempoChange(change.midiTick(), change.tempoMpq(), lastMicros));
+                normalized.set(normalized.size() - 1, new TempoChange(change.midiTick(), change.tempoMpq(), timeNumerator));
                 lastTempoMpq = change.tempoMpq();
                 continue;
             }
 
-            lastMicros += ticksToMicros(change.midiTick() - lastMidiTick, sequence.getResolution(), lastTempoMpq);
-            normalized.add(new TempoChange(change.midiTick(), change.tempoMpq(), lastMicros));
+            timeNumerator = Math.addExact(timeNumerator, Math.multiplyExact(change.midiTick() - lastMidiTick, (long) lastTempoMpq));
+            normalized.add(new TempoChange(change.midiTick(), change.tempoMpq(), timeNumerator));
             lastMidiTick = change.midiTick();
             lastTempoMpq = change.tempoMpq();
         }
@@ -552,23 +418,27 @@ final class MidiSongImporter {
     private static int toMinecraftTick(long midiTick, Sequence sequence, List<TempoChange> tempoChanges) {
         long micros;
         if (sequence.getDivisionType() == Sequence.PPQ) {
-            TempoChange activeTempo = tempoChanges.getFirst();
-            for (TempoChange tempoChange : tempoChanges) {
-                if (tempoChange.midiTick() > midiTick) break;
-                activeTempo = tempoChange;
+            // Tempo-dense files must not scan the whole tempo map for every attack.
+            int low = 0;
+            int high = tempoChanges.size() - 1;
+            while (low < high) {
+                int middle = (low + high + 1) >>> 1;
+                if (tempoChanges.get(middle).midiTick() <= midiTick) low = middle;
+                else high = middle - 1;
             }
-            micros = activeTempo.microsAtChange()
-                    + ticksToMicros(midiTick - activeTempo.midiTick(), sequence.getResolution(), activeTempo.tempoMpq());
+            TempoChange activeTempo = tempoChanges.get(low);
+            // Keep the PPQ denominator until the final conversion. Rounding each tempo
+            // segment to microseconds can move a note across a 25 ms tick boundary.
+            long numerator = Math.addExact(activeTempo.timeNumerator(),
+                    Math.multiplyExact(midiTick - activeTempo.midiTick(), (long) activeTempo.tempoMpq()));
+            long denominator = (1_000_000L / MINECRAFT_TICKS_PER_SECOND) * sequence.getResolution();
+            long roundedTicks = numerator / denominator + (numerator % denominator >= denominator / 2 ? 1 : 0);
+            return Math.max(0, Math.toIntExact(roundedTicks));
         } else {
             micros = Math.round((midiTick * 1_000_000.0) / (sequence.getDivisionType() * sequence.getResolution()));
         }
 
         return Math.max(0, (int) Math.round(micros / (1_000_000.0 / MINECRAFT_TICKS_PER_SECOND)));
-    }
-
-    private static long ticksToMicros(long ticks, int resolution, int tempoMpq) {
-        if (ticks <= 0) return 0;
-        return Math.round((ticks * (double) tempoMpq) / Math.max(1, resolution));
     }
 
     private static String mapProgramToInstrumentName(int program) {
@@ -602,10 +472,7 @@ final class MidiSongImporter {
     private record SourceLayer(String name, String preferredInstrumentName, List<Song.SongNoteEvent> events) {
     }
 
-    private record LayerNoteKey(int tick, int midiNote) {
-    }
-
-    private record TempoChange(long midiTick, int tempoMpq, long microsAtChange) {
+    private record TempoChange(long midiTick, int tempoMpq, long timeNumerator) {
     }
 
     private record LayerRange(int min, int max, int center) {

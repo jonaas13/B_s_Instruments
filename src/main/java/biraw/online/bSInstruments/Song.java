@@ -59,7 +59,7 @@ public class Song {
         if (fromExclusive < toInclusive) {
             return songLayer.eventsBetweenTicks(fromExclusive + 1, toInclusive);
         }
-        if (fromExclusive == toInclusive) return songLayer.eventsAtTick(toInclusive);
+        if (fromExclusive == toInclusive) return List.of();
 
         List<SongNoteEvent> wrappedEvents = new ArrayList<>();
         wrappedEvents.addAll(songLayer.eventsBetweenTicks(fromExclusive + 1, durationTicks - 1));
@@ -173,7 +173,12 @@ public class Song {
         }
     }
 
-    public record SongNoteEvent(int tick, int midiNote, int velocity, double pitchOffsetSemitones) {
+    public record SongNoteEvent(int tick, int midiNote, int velocity, double pitchOffsetSemitones,
+                                boolean continuesHeldFluteNote) {
+        public SongNoteEvent(int tick, int midiNote, int velocity, double pitchOffsetSemitones) {
+            this(tick, midiNote, velocity, pitchOffsetSemitones, false);
+        }
+
         public SongNoteEvent(int tick, int midiNote, int velocity) {
             this(tick, midiNote, velocity, 0.0);
         }
@@ -182,7 +187,7 @@ public class Song {
             tick = Math.max(0, tick);
             midiNote = Math.clamp(midiNote, 0, 127);
             velocity = Math.clamp(velocity, 1, 127);
-            pitchOffsetSemitones = Math.clamp(pitchOffsetSemitones, -2.0, 2.0);
+            pitchOffsetSemitones = Math.clamp(pitchOffsetSemitones, -128.0, 128.0);
         }
     }
 }

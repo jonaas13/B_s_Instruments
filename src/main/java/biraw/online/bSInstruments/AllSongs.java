@@ -36,7 +36,6 @@ public final class AllSongs {
     private static List<Song> allSongs;
     private static Map<String, Song> songsByName;
     private static List<String> songNames;
-    private static int skippedSongCount;
 
     private AllSongs() {
     }
@@ -141,140 +140,162 @@ public final class AllSongs {
         allSongs = null;
         songsByName = null;
         songNames = null;
-        skippedSongCount = 0;
     }
 
     private static void ensureLoaded() {
         if (allSongs != null) return;
-
-        List<Song> loadedSongs = new ArrayList<>();
-        skippedSongCount = 0;
-        loadBundledSongs(loadedSongs);
-        loadExternalSongs(loadedSongs);
-        indexSongs(loadedSongs);
+        reload();
     }
 
-    private static void loadBundledSongs(List<Song> songs) {
-        InputStream indexStream = BSInstruments.getInstance().getResource(BUNDLED_SONG_INDEX);
-        if (indexStream == null) return;
+    public static int reload() {
+        return install(load(BSInstruments.getInstance()));
+    }
 
-        try (InputStream closeableIndexStream = indexStream) {
-            List<String> resourceNames = new String(closeableIndexStream.readAllBytes())
-                    .lines()
-                    .map(String::trim)
-                    .filter(line -> !line.isBlank() && !line.startsWith("#"))
-                    .toList();
-            for (String resourceName : resourceNames) {
+    static LoadedSongs load(BSInstruments plugin) {
+        return new Loader(plugin).load();
+    }
+
+    static int install(LoadedSongs loaded) {
+        allSongs = loaded.songs();
+        songsByName = loaded.byName();
+        songNames = loaded.names();
+        BSInstruments.getInstance().getLogger().info("Loaded " + allSongs.size()
+                + " MIDI songs (" + loaded.skipped() + " skipped).");
+        return allSongs.size();
+    }
+
+    record LoadedSongs(List<Song> songs, Map<String, Song> byName, List<String> names, int skipped) {
+    }
+
+    // Each load owns its state; background parsing never changes the active catalog.
+    private static final class Loader {
+        private final BSInstruments plugin;
+        private int skippedSongCount;
+
+        private Loader(BSInstruments plugin) {
+            this.plugin = plugin;
+        }
+
+        private LoadedSongs load() {
+            List<Song> songs = new ArrayList<>();
+            loadBundledSongs(songs);
+            loadExternalSongs(songs);
+            return indexSongs(songs);
+        }
+
+        private void loadBundledSongs(List<Song> songs) {
+            InputStream indexStream = plugin.getResource(BUNDLED_SONG_INDEX);
+            if (indexStream == null) return;
+
+            try (InputStream closeableIndexStream = indexStream) {
+                List<String> resourceNames = new String(closeableIndexStream.readAllBytes())
+                        .lines()
+                        .map(String::trim)
+                        .filter(line -> !line.isBlank() && !line.startsWith("#"))
+                        .toList();
+                for (String resourceName : resourceNames) {
+                    if (songs.size() >= MAX_LOADED_SONGS) {
+                        warn("MIDI song limit reached. Skipping remaining bundled songs.");
+                        skippedSongCount++;
+                        break;
+                    }
+                    if (!isMidiName(resourceName)) continue;
+                    try (InputStream songStream = plugin.getResource(resourceName)) {
+                        if (songStream == null) {
+                            warn("Bundled MIDI is listed but missing: " + resourceName);
+                            skippedSongCount++;
+                            continue;
+                        }
+                        String title = MidiSongImporter.titleFromFileName(Path.of(resourceName));
+                        songs.add(MidiSongImporter.importSong(title, songStream, BSInstruments.shouldAddSongPercussion()));
+                    } catch (IOException | InvalidMidiDataException exception) {
+                        warn("Skipping bundled MIDI " + resourceName + ": " + exception.getMessage());
+                        skippedSongCount++;
+                    }
+                }
+            } catch (IOException exception) {
+                warn("Could not read bundled MIDI index: " + exception.getMessage());
+                skippedSongCount++;
+            }
+        }
+
+        private void loadExternalSongs(List<Song> songs) {
+            Path songDirectory = plugin.getDataFolder().toPath().resolve(SONG_DIRECTORY);
+            try {
+                Files.createDirectories(songDirectory);
+            } catch (IOException exception) {
+                warn("Could not create MIDI song folder " + songDirectory + ": " + exception.getMessage());
+                skippedSongCount++;
+                return;
+            }
+
+            List<Path> midiFiles;
+            try (var paths = Files.list(songDirectory)) {
+                midiFiles = paths
+                        .filter(Files::isRegularFile)
+                        .filter(path -> isMidiName(path.getFileName().toString()))
+                        .sorted(Comparator.comparing(path -> path.getFileName().toString().toLowerCase(Locale.ROOT)))
+                        .toList();
+            } catch (IOException exception) {
+                warn("Could not scan MIDI song folder " + songDirectory + ": " + exception.getMessage());
+                skippedSongCount++;
+                return;
+            }
+
+            for (Path midiFile : midiFiles) {
                 if (songs.size() >= MAX_LOADED_SONGS) {
-                    warn("MIDI song limit reached. Skipping remaining bundled songs.");
+                    warn("MIDI song limit reached. Skipping remaining external songs.");
                     skippedSongCount++;
                     break;
                 }
-                if (!isMidiName(resourceName)) continue;
-                try (InputStream songStream = BSInstruments.getInstance().getResource(resourceName)) {
-                    if (songStream == null) {
-                        warn("Bundled MIDI is listed but missing: " + resourceName);
+                try {
+                    if (Files.size(midiFile) > MAX_MIDI_FILE_BYTES) {
+                        warn("Skipping MIDI " + midiFile.getFileName() + ": file is larger than " + MAX_MIDI_FILE_BYTES + " bytes");
                         skippedSongCount++;
                         continue;
                     }
-                    String title = MidiSongImporter.titleFromFileName(Path.of(resourceName));
-                    songs.add(MidiSongImporter.importSong(title, songStream));
-                } catch (IOException | InvalidMidiDataException exception) {
-                    warn("Skipping bundled MIDI " + resourceName + ": " + exception.getMessage());
-                    skippedSongCount++;
-                }
-            }
-        } catch (IOException exception) {
-            warn("Could not read bundled MIDI index: " + exception.getMessage());
-            skippedSongCount++;
-        }
-    }
-
-    private static void loadExternalSongs(List<Song> songs) {
-        Path songDirectory = BSInstruments.getInstance().getDataFolder().toPath().resolve(SONG_DIRECTORY);
-        try {
-            Files.createDirectories(songDirectory);
-        } catch (IOException exception) {
-            warn("Could not create MIDI song folder " + songDirectory + ": " + exception.getMessage());
-            skippedSongCount++;
-            return;
-        }
-
-        List<Path> midiFiles;
-        try (var paths = Files.list(songDirectory)) {
-            midiFiles = paths
-                    .filter(Files::isRegularFile)
-                    .filter(path -> isMidiName(path.getFileName().toString()))
-                    .sorted(Comparator.comparing(path -> path.getFileName().toString().toLowerCase(Locale.ROOT)))
-                    .toList();
-        } catch (IOException exception) {
-            warn("Could not scan MIDI song folder " + songDirectory + ": " + exception.getMessage());
-            skippedSongCount++;
-            return;
-        }
-
-        for (Path midiFile : midiFiles) {
-            if (songs.size() >= MAX_LOADED_SONGS) {
-                warn("MIDI song limit reached. Skipping remaining external songs.");
-                skippedSongCount++;
-                break;
-            }
-            try {
-                if (Files.size(midiFile) > MAX_MIDI_FILE_BYTES) {
-                    warn("Skipping MIDI " + midiFile.getFileName() + ": file is larger than " + MAX_MIDI_FILE_BYTES + " bytes");
+                } catch (IOException exception) {
+                    warn("Skipping MIDI " + midiFile.getFileName() + ": could not read file size");
                     skippedSongCount++;
                     continue;
                 }
-            } catch (IOException exception) {
-                warn("Skipping MIDI " + midiFile.getFileName() + ": could not read file size");
-                skippedSongCount++;
-                continue;
-            }
-            try (InputStream inputStream = Files.newInputStream(midiFile)) {
-                songs.add(MidiSongImporter.importSong(
-                        MidiSongImporter.titleFromFileName(midiFile),
-                        inputStream
-                ));
-            } catch (IOException | InvalidMidiDataException exception) {
-                warn("Skipping MIDI " + midiFile.getFileName() + ": " + exception.getMessage());
-                skippedSongCount++;
+                try (InputStream inputStream = Files.newInputStream(midiFile)) {
+                    songs.add(MidiSongImporter.importSong(
+                            MidiSongImporter.titleFromFileName(midiFile),
+                            inputStream,
+                            BSInstruments.shouldAddSongPercussion()
+                    ));
+                } catch (IOException | InvalidMidiDataException exception) {
+                    warn("Skipping MIDI " + midiFile.getFileName() + ": " + exception.getMessage());
+                    skippedSongCount++;
+                }
             }
         }
-    }
 
-    private static void indexSongs(List<Song> songs) {
-        Map<String, Song> loadedSongsByName = new HashMap<>();
-        List<String> loadedSongNames = new ArrayList<>();
-        List<Song> uniqueSongs = new ArrayList<>();
+        private LoadedSongs indexSongs(List<Song> songs) {
+            Map<String, Song> loadedSongsByName = new HashMap<>();
+            List<String> loadedSongNames = new ArrayList<>();
+            List<Song> uniqueSongs = new ArrayList<>();
 
-        for (Song song : songs) {
-            String lookupName = song.lookupName();
-            if (loadedSongsByName.containsKey(lookupName)) {
-                warn("Skipping duplicate MIDI song id: " + lookupName);
-                skippedSongCount++;
-                continue;
+            for (Song song : songs) {
+                String lookupName = song.lookupName();
+                if (loadedSongsByName.containsKey(lookupName)) {
+                    warn("Skipping duplicate MIDI song id: " + lookupName);
+                    skippedSongCount++;
+                    continue;
+                }
+                loadedSongsByName.put(lookupName, song);
+                loadedSongNames.add(lookupName);
+                uniqueSongs.add(song);
             }
-            loadedSongsByName.put(lookupName, song);
-            loadedSongNames.add(lookupName);
-            uniqueSongs.add(song);
+
+            return new LoadedSongs(List.copyOf(uniqueSongs), Map.copyOf(loadedSongsByName),
+                    List.copyOf(loadedSongNames), skippedSongCount);
         }
 
-        allSongs = List.copyOf(uniqueSongs);
-        songsByName = Map.copyOf(loadedSongsByName);
-        songNames = List.copyOf(loadedSongNames);
-        int totalLayers = 0;
-        int totalEvents = 0;
-        for (Song song : allSongs) {
-            totalLayers += song.layerCount();
-            totalEvents += song.totalEventCount();
+        private void warn(String message) {
+            plugin.getLogger().warning(message);
         }
-        BSInstruments.getInstance().getLogger().info(
-                "Loaded " + allSongs.size()
-                        + " MIDI songs (" + totalLayers
-                        + " layers, " + totalEvents
-                        + " note events, " + skippedSongCount
-                        + " skipped)."
-        );
     }
 
     private static boolean hasSongCustomModelData(ItemMeta meta) {
@@ -316,8 +337,5 @@ public final class AllSongs {
         return lowerName.endsWith(".mid") || lowerName.endsWith(".midi");
     }
 
-    private static void warn(String message) {
-        BSInstruments.getInstance().getLogger().warning(message);
-    }
 
 }

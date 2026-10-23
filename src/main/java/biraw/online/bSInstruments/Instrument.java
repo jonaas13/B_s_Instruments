@@ -13,6 +13,7 @@ import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.Note;
+import org.bukkit.Particle;
 import org.bukkit.SoundCategory;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
@@ -51,11 +52,10 @@ public class Instrument implements Listener {
     private static final double LEFT_AIR_REACH = 5.0;
     private static final int RIGHT_CLICK_REPEAT_TICKS = 4;
     private static final int MUTED_WARNING_COOLDOWN_TICKS = 60;
+    private static final int NOTE_PARTICLE_INTERVAL_TICKS = 10;
     private static final int MIN_SONG_NOTE_ID = 0;
     private static final int MAX_SONG_NOTE_ID = 24;
     private static final int MIDI_NOTE_BLOCK_F_SHARP_3 = 54;
-    private static final int MIN_CUSTOM_SOUND_OFFSET = -24;
-    private static final int MAX_CUSTOM_SOUND_OFFSET = 24;
     private static final List<Note.Tone> NATURAL_NOTES = List.of(Note.Tone.G, Note.Tone.A, Note.Tone.B, Note.Tone.C, Note.Tone.D, Note.Tone.E, Note.Tone.F);
     private static final List<Note.Tone> SHARP_NOTES = List.of(Note.Tone.F, Note.Tone.G, Note.Tone.A, Note.Tone.B, Note.Tone.C, Note.Tone.D, Note.Tone.E);
     private static final List<NamedTextColor> NATURAL_NOTE_COLORS = List.of(
@@ -77,6 +77,7 @@ public class Instrument implements Listener {
             NamedTextColor.AQUA          // E
     );
     private static final Map<UUID, Integer> LAST_PLAY_TICK = new HashMap<>();
+    private static final Map<UUID, Integer> LAST_PARTICLE_TICK = new HashMap<>();
     private static final Map<UUID, Integer> LAST_LEFT_CLICK_TICK = new HashMap<>();
     private static final Map<UUID, Integer> LAST_RIGHT_CLICK_TICK = new HashMap<>();
     private static final Map<UUID, Integer> LEFT_AIR_CLICK_CANDIDATE_TICK = new HashMap<>();
@@ -244,18 +245,47 @@ public class Instrument implements Listener {
         return new SongPlaybackTuning(customSoundOffsetForOctave());
     }
 
+    List<Song.SongNoteEvent> songNotesForPlayback(List<Song.SongNoteEvent> events) {
+        if (!sname.equals("flute") || !BSInstruments.shouldMergeOverlappingFluteNotes()) return events;
+        return events.stream().filter(event -> !event.continuesHeldFluteNote()).toList();
+    }
+
+    List<SoundNote> songSoundsForPlayback(List<Song.SongNoteEvent> events, SongPlaybackTuning tuning) {
+        List<SoundNote> sounds = new ArrayList<>();
+        for (Song.SongNoteEvent event : songNotesForPlayback(events)) {
+            SoundNote sound = getSongSoundNote(event.midiNote(), event.velocity(), event.pitchOffsetSemitones(), tuning);
+            if (!sound.octaveAdjusted() || BSInstruments.shouldFoldOutOfRangeSongNotes()) sounds.add(sound);
+        }
+        return sounds;
+    }
+
     void playSongNotes(Player player, List<Song.SongNoteEvent> events, SongPlaybackTuning tuning) {
-        if (events.isEmpty()) return;
+        List<SoundNote> sounds = songSoundsForPlayback(events, tuning);
+        if (sounds.isEmpty()) return;
+        showNoteParticle(player, Math.floorMod(sounds.getFirst().noteId(), 24));
 
         warnIfMuted(player, Bukkit.getCurrentTick());
         List<Player> listeners = getSongListeners(player);
         if (listeners.isEmpty()) return;
 
-        for (Song.SongNoteEvent event : events) {
-            SoundNote soundNote = getSongSoundNote(event.midiNote(), event.velocity(), event.pitchOffsetSemitones(), tuning);
+        for (SoundNote sound : sounds) {
             for (Player listener : listeners) {
-                listener.playSound(player.getLocation(), soundNote.sound(), SoundCategory.RECORDS, soundNote.volume(), soundNote.pitch());
+                listener.playSound(player.getLocation(), sound.sound(), SoundCategory.RECORDS, sound.volume(), sound.pitch());
             }
+        }
+    }
+
+    /** Entity playback shares tuning and listener mute policy, without inventory side effects. */
+    void playEntitySongNotes(org.bukkit.Location origin, List<Song.SongNoteEvent> events,
+                             SongPlaybackTuning tuning, double radius, float volume) {
+        List<SoundNote> sounds = songSoundsForPlayback(events, tuning);
+        if (sounds.isEmpty()) return;
+        double radiusSquared = Math.min(radius * radius, BSInstruments.getSongHearingRadiusSquared());
+        for (Player listener : Bukkit.getOnlinePlayers()) {
+            if (MuteManager.isMuted(listener) || !listener.getWorld().equals(origin.getWorld())
+                    || listener.getLocation().distanceSquared(origin) > radiusSquared) continue;
+            for (SoundNote sound : sounds)
+                listener.playSound(origin, sound.sound(), SoundCategory.RECORDS, sound.volume() * volume, sound.pitch());
         }
     }
 
@@ -396,6 +426,7 @@ public class Instrument implements Listener {
     static void clearPlayerState(Player player) {
         UUID playerId = player.getUniqueId();
         LAST_PLAY_TICK.remove(playerId);
+        LAST_PARTICLE_TICK.remove(playerId);
         LAST_LEFT_CLICK_TICK.remove(playerId);
         LAST_RIGHT_CLICK_TICK.remove(playerId);
         LEFT_AIR_CLICK_CANDIDATE_TICK.remove(playerId);
@@ -414,6 +445,7 @@ public class Instrument implements Listener {
         LEFT_AIR_TASKS.values().forEach(BukkitTask::cancel);
         RIGHT_CLICK_TASKS.values().forEach(BukkitTask::cancel);
         LAST_PLAY_TICK.clear();
+        LAST_PARTICLE_TICK.clear();
         LAST_LEFT_CLICK_TICK.clear();
         LAST_RIGHT_CLICK_TICK.clear();
         LEFT_AIR_CLICK_CANDIDATE_TICK.clear();
@@ -596,10 +628,6 @@ public class Instrument implements Listener {
         return customSoundBase != null && octave != 0;
     }
 
-    private String getCustomOctaveSound() {
-        return customSongSound(customSoundOffsetForOctave());
-    }
-
     boolean matchesSongLayer(Song.SongLayer layer) {
         return songLayerMatchScore(layer) > 0;
     }
@@ -627,9 +655,9 @@ public class Instrument implements Listener {
     boolean canUseSongLayerAsFallback(Song.SongLayer layer) {
         String preferredInstrumentName = layer.preferredInstrumentName();
         if (preferredInstrumentName.equals("percussion")) return isPercussionLike();
-        if (preferredInstrumentName.equals("bass-guitar") || preferredInstrumentName.equals("didgeridoo"))
-            return isBassLike();
-        return !isPercussionLike() && !isBassLike();
+        // A melodic fallback is preferable to duplicating an occupied part. Pitch
+        // coverage is checked by the assignment scorer before accepting this fallback.
+        return !isPercussionLike();
     }
 
     private boolean isPercussionLike() {
@@ -666,52 +694,76 @@ public class Instrument implements Listener {
                 || instrumentName.equals("oxidized-trumpet");
     }
 
+    int songRegisterCenter() {
+        // Musical register of the selected item, independent of resource-pack file names.
+        return MIDI_NOTE_BLOCK_F_SHARP_3 + 12 + nativeSongSampleOffset() + octave * 12;
+    }
+
     private int tunedSongNoteId(int midiNote) {
         return (midiNote - MIDI_NOTE_BLOCK_F_SHARP_3)
+                - nativeSongSampleOffset()
                 + (octave * 12)
                 + BSInstruments.getSongPitchOffsetSemitones();
+    }
+
+    private int nativeSongSampleOffset() {
+        if (customSoundBase == null) return 0; // The fallback renderer uses the harp sample.
+        // Vanilla samples have different roots at playback pitch 1.0 (harp is MIDI 66).
+        // Compensate the sample's root, independently of the player's octave variant.
+        return switch (sname) {
+            case "bass-guitar", "didgeridoo" -> -24;
+            case "guitar" -> -12;
+            case "flute", "cow-bell" -> 12;
+            case "bell", "chime", "xylophone" -> 24;
+            default -> 0;
+        };
     }
 
     SoundNote getSongSoundNote(int midiNote, int velocity, double pitchOffsetSemitones, SongPlaybackTuning tuning) {
         int tunedNoteId = tunedSongNoteId(midiNote);
         if (customSoundBase != null) {
-            int soundOffset = tuning.soundOffset();
-            int noteId = tunedNoteId - soundOffset;
-
-            // Minecraft clamps pitch to 0.5..2.0. Use an adjacent octave sample only
-            // when needed, preserving the exact sound and pitch of notes already in range.
-            while (noteId + pitchOffsetSemitones < MIN_SONG_NOTE_ID && soundOffset > MIN_CUSTOM_SOUND_OFFSET) {
-                soundOffset -= 12;
-                noteId += 12;
-            }
-            while (noteId + pitchOffsetSemitones > MAX_SONG_NOTE_ID && soundOffset < MAX_CUSTOM_SOUND_OFFSET) {
-                soundOffset += 12;
-                noteId -= 12;
-            }
-
-            // Beyond the pack's outermost samples, keep the note name in a playable octave.
-            while (noteId + pitchOffsetSemitones < MIN_SONG_NOTE_ID) noteId += 12;
-            while (noteId + pitchOffsetSemitones > MAX_SONG_NOTE_ID) noteId -= 12;
-
-            return new SoundNote(
-                    customSongSound(soundOffset),
-                    noteId,
-                    velocity,
-                    pitchOffsetSemitones
-            );
+            return renderCustomNote(tunedNoteId, velocity, pitchOffsetSemitones, tuning);
         }
 
         return new SoundNote(
                 "block.note_block.harp",
-                transposeIntoPlayableRange(tunedNoteId),
+                transposeIntoPlayableRange(tunedNoteId, pitchOffsetSemitones),
                 velocity,
-                pitchOffsetSemitones
+                pitchOffsetSemitones,
+                tunedNoteId + pitchOffsetSemitones < MIN_SONG_NOTE_ID
+                        || tunedNoteId + pitchOffsetSemitones > MAX_SONG_NOTE_ID
         );
     }
 
-    private int transposeIntoPlayableRange(int noteId) {
-        while (noteId < MIN_SONG_NOTE_ID) noteId += 12;
-        while (noteId > MAX_SONG_NOTE_ID) noteId -= 12;
+    SoundNote getManualSoundNote(int noteId) {
+        return renderCustomNote(noteId + octave * 12, 96, 0, createSongPlaybackTuning());
+    }
+
+    private SoundNote renderCustomNote(int tunedNoteId, int velocity, double bend, SongPlaybackTuning tuning) {
+        InstrumentSampleLayout layout = BSInstruments.getInstrumentSampleLayout();
+        int preferred = tuning.soundOffset() / 12;
+        int chosen = preferred;
+        double bestDistance = Double.POSITIVE_INFINITY;
+        int bestPreference = Integer.MAX_VALUE;
+        for (int candidate = -2; candidate <= 2; candidate++) {
+            double note = tunedNoteId - layout.offset(sname, candidate) + bend;
+            double distance = Math.max(0, Math.max(MIN_SONG_NOTE_ID - note, note - MAX_SONG_NOTE_ID));
+            int preference = Math.abs(candidate - preferred);
+            if (distance < bestDistance || distance == bestDistance && preference < bestPreference) {
+                chosen = candidate;
+                bestDistance = distance;
+                bestPreference = preference;
+            }
+        }
+        int noteId = tunedNoteId - layout.offset(sname, chosen);
+        // Fold only if no supplied sample can represent the requested pitch.
+        noteId = transposeIntoPlayableRange(noteId, bend);
+        return new SoundNote(customSongSound(chosen * 12), noteId, velocity, bend, bestDistance > 0);
+    }
+
+    private int transposeIntoPlayableRange(int noteId, double pitchOffsetSemitones) {
+        while (noteId + pitchOffsetSemitones < MIN_SONG_NOTE_ID) noteId += 12;
+        while (noteId + pitchOffsetSemitones > MAX_SONG_NOTE_ID) noteId -= 12;
         return noteId;
     }
 
@@ -753,9 +805,12 @@ public class Instrument implements Listener {
         return listeners;
     }
 
-    record SoundNote(String sound, int noteId, int velocity, double pitchOffsetSemitones) {
+    record SoundNote(String sound, int noteId, int velocity, double pitchOffsetSemitones, boolean octaveAdjusted) {
+        SoundNote(String sound, int noteId, int velocity, double pitchOffsetSemitones) {
+            this(sound, noteId, velocity, pitchOffsetSemitones, false);
+        }
         float volume() {
-            return NOTE_VOLUME * Math.clamp(velocity / 96.0f, 0.35f, 1.0f);
+            return NOTE_VOLUME * Math.clamp(velocity, 0, 127) / 96.0f;
         }
 
         float pitch() {
@@ -763,12 +818,24 @@ public class Instrument implements Listener {
         }
     }
 
+    private static void showNoteParticle(Player player, int noteId) {
+        int tick = Bukkit.getCurrentTick();
+        Integer lastTick = LAST_PARTICLE_TICK.get(player.getUniqueId());
+        if (lastTick != null && tick - lastTick < NOTE_PARTICLE_INTERVAL_TICKS) return;
+        LAST_PARTICLE_TICK.put(player.getUniqueId(), tick);
+        // NOTE uses the X offset as its color when count is zero (one particle).
+        player.getWorld().spawnParticle(Particle.NOTE, player.getEyeLocation().add(0, 0.35, 0),
+                0, noteId / 24.0, 0, 0, 1);
+    }
+
     private void playForListeners(Player player, Note note) {
+        showNoteParticle(player, note.getId());
         for (Player listener : Bukkit.getOnlinePlayers()) {
             if (MuteManager.isMuted(listener)) continue;
 
             if (usesCustomOctaveSound()) {
-                listener.playSound(player.getLocation(), getCustomOctaveSound(), SoundCategory.RECORDS, NOTE_VOLUME, note.getPitch());
+                SoundNote sound = getManualSoundNote(note.getId());
+                listener.playSound(player.getLocation(), sound.sound(), SoundCategory.RECORDS, NOTE_VOLUME, sound.pitch());
             } else {
                 listener.playNote(player.getLocation(), instrument, note);
             }

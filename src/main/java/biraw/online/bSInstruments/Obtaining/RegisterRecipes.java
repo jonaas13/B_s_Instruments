@@ -13,11 +13,20 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.CraftItemEvent;
 import org.bukkit.inventory.RecipeChoice;
 import org.bukkit.inventory.ShapelessRecipe;
+import org.bukkit.scheduler.BukkitRunnable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.ArrayDeque;
+import java.util.Queue;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 public class RegisterRecipes implements Listener {
+    private static final Map<NamespacedKey, SongRecipeDefinition> SONG_RECIPES = new HashMap<>();
     private static final List<Material> SONG_RECIPE_ACCENTS = List.of(
             Material.FEATHER,
             Material.GOLD_NUGGET,
@@ -76,6 +85,7 @@ public class RegisterRecipes implements Listener {
     }
 
     public RegisterRecipes() {
+        SONG_RECIPES.clear();
         BSRecipe.register(AllInstruments.getInstrumentByName("guitar").getItem(),
                 null, Material.STRING, Material.STICK,
                 Material.STRING, Material.STICK, Material.STRING,
@@ -266,7 +276,65 @@ public class RegisterRecipes implements Listener {
                 && !instrumentName.endsWith("-2");
     }
 
-    private void addSongRecipes() {
+    public static CompletableFuture<Void> reloadSongRecipes() {
+        Queue<Runnable> changes = new ArrayDeque<>();
+        List<NamespacedKey> registeredKeys = BSRecipe.keys();
+        SONG_RECIPES.keySet().retainAll(new HashSet<>(registeredKeys));
+        List<MaterialPair> pairs = getSongRecipeAccentPairs();
+        List<Song> songs = BSInstruments.shouldRegisterSongRecipes() ? AllSongs.getAllSongs() : List.of();
+        songs = songs.subList(0, Math.min(songs.size(), pairs.size()));
+        Map<String, Song> desired = new HashMap<>();
+        for (Song song : songs) desired.put(song.id(), song);
+        Set<String> retainedSongs = new HashSet<>();
+        Set<MaterialPair> usedPairs = new HashSet<>();
+        for (NamespacedKey key : registeredKeys) {
+            if (!key.getKey().startsWith("song_recipe_")) continue;
+            SongRecipeDefinition existing = SONG_RECIPES.get(key);
+            Song song = existing == null ? null : desired.get(existing.id());
+            // MIDI notes are resolved by song ID at playback time. Only the sheet
+            // music's ID/title affect the recipe output, so note edits need no mutation.
+            if (song != null && existing.title().equals(song.title())) {
+                retainedSongs.add(song.id());
+                usedPairs.add(existing.accents());
+            } else {
+                changes.add(() -> {
+                    BSRecipe.unregister(key);
+                    SONG_RECIPES.remove(key);
+                });
+            }
+        }
+        var availablePairs = pairs.stream().filter(pair -> !usedPairs.contains(pair)).iterator();
+        for (Song song : songs) {
+            if (retainedSongs.contains(song.id())) continue;
+            MaterialPair pair = availablePairs.next();
+            changes.add(() -> addSongRecipe(song, pair.first(), pair.second()));
+        }
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        if (changes.isEmpty()) {
+            completion.complete(null);
+            return completion;
+        }
+        // Paper 26.2 resends every recipe on each mutation, even with resendRecipes=false.
+        // Keep Bukkit access on the server thread, but let ticks run between mutations.
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                try {
+                    changes.remove().run();
+                    if (changes.isEmpty()) {
+                        cancel();
+                        completion.complete(null);
+                    }
+                } catch (RuntimeException exception) {
+                    cancel();
+                    completion.completeExceptionally(exception);
+                }
+            }
+        }.runTaskTimer(BSInstruments.getInstance(), 1L, 1L);
+        return completion;
+    }
+
+    private static void addSongRecipes() {
         if (!BSInstruments.shouldRegisterSongRecipes()) return;
 
         List<MaterialPair> accentPairs = getSongRecipeAccentPairs();
@@ -280,7 +348,7 @@ public class RegisterRecipes implements Listener {
         }
     }
 
-    private void addSongRecipe(Song song, Material firstAccent, Material secondAccent) {
+    private static void addSongRecipe(Song song, Material firstAccent, Material secondAccent) {
         NamespacedKey key = new NamespacedKey(BSInstruments.getInstance(),
                 "song_recipe_" + BSInstruments.nextRecipeId());
         ShapelessRecipe recipe = new ShapelessRecipe(key, song.getItem());
@@ -289,11 +357,15 @@ public class RegisterRecipes implements Listener {
         recipe.addIngredient(Material.NOTE_BLOCK);
         recipe.addIngredient(firstAccent);
         recipe.addIngredient(secondAccent);
-        Bukkit.addRecipe(recipe);
+        if (!Bukkit.addRecipe(recipe)) {
+            throw new IllegalStateException("Could not register song recipe " + key);
+        }
         BSRecipe.track(key);
+        SONG_RECIPES.put(key, new SongRecipeDefinition(song.id(), song.title(),
+                new MaterialPair(firstAccent, secondAccent)));
     }
 
-    private List<MaterialPair> getSongRecipeAccentPairs() {
+    private static List<MaterialPair> getSongRecipeAccentPairs() {
         List<MaterialPair> pairs = new ArrayList<>();
         for (int first = 0; first < SONG_RECIPE_ACCENTS.size(); first++) {
             for (int second = first; second < SONG_RECIPE_ACCENTS.size(); second++) {
@@ -304,6 +376,9 @@ public class RegisterRecipes implements Listener {
     }
 
     private record MaterialPair(Material first, Material second) {
+    }
+
+    private record SongRecipeDefinition(String id, String title, MaterialPair accents) {
     }
 
     private void addTuningRecipe(String resultName, String sourceName, Material modifier) {

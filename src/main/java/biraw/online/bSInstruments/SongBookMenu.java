@@ -34,6 +34,14 @@ public final class SongBookMenu implements Listener {
         open(player, 0);
     }
 
+    public static void refreshOpenMenus() {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (player.getOpenInventory().getTopInventory().getHolder() instanceof SongBookHolder holder) {
+                open(player, holder.page());
+            }
+        }
+    }
+
     private static void open(Player player, int page) {
         List<Song> songs = AllSongs.getUnlockedSongs(player);
         int maxPage = maxPage(songs.size());

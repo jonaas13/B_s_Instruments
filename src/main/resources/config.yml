@@ -1,3 +1,17 @@
+# Sample pitches in rp-26.3-1.zip differ from the octave suffixes on their names.
+# rp-26.3 compensates those actual pitches; standard is for samples spaced exactly 12 semitones apart.
+# Applies to manual playing and songs. Reload with /instrument reload.
+instrument-sample-layout: rp-26.3
+
+# Preserve separate MIDI attacks by default, even when same-pitch flute notes overlap.
+# Enable only if you prefer overlapping identical held flute notes to sound once.
+song-merge-overlapping-flute-notes: false
+
+# Only affects notes outside ALL available samples, not notes outside the base octave.
+# skip: omit unplayable pitches; octave: shift them by whole octaves to keep an attack.
+# Neither option can reproduce pitches unsupported by the pack. Reload with /instrument reload.
+song-out-of-range-notes: skip
+
 # Adjust this only if every imported MIDI song sounds consistently sharp or flat.
 # Use -1 when songs sound one semitone too high, 1 when they sound one semitone too low.
 song-pitch-offset-semitones: 0
@@ -14,3 +28,8 @@ register-song-recipes: true
 # Vanilla hand animation shown while holding right-click with wind instruments.
 # Try TOOT_HORN, BOW, SPYGLASS, CROSSBOW, SPEAR, BRUSH, EAT, DRINK, BLOCK, or NONE.
 instrument-use-animation: TOOT_HORN
+
+# Add a quiet beat-aligned rhythm only when the MIDI has no percussion.
+# Uses audible note attacks and the file's meter; SMPTE files get no guessed beat.
+# Disable for the original arrangement. Takes effect after /instrument reload.
+song-add-percussion: true
