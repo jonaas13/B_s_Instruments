@@ -50,7 +50,7 @@ public final class SongBookMenu implements Listener {
         Inventory inventory = Bukkit.createInventory(
                 holder,
                 INVENTORY_SIZE,
-                Component.text("Song Book " + (clampedPage + 1) + "/" + (maxPage + 1), NamedTextColor.DARK_PURPLE)
+                Component.text("Song Book " + (clampedPage + 1) + "/" + (maxPage + 1), NamedTextColor.GOLD)
         );
         holder.setInventory(inventory);
 

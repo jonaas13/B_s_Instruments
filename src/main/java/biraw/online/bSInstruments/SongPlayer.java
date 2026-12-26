@@ -26,6 +26,10 @@ public class SongPlayer {
     private static final Map<UUID, Participant> ACTIVE_ENTITIES = new HashMap<>();
 
     static StartResult startEntities(Request request, java.util.function.Function<String, Instrument> instrumentLookup) {
+        return startEntities(request, instrumentLookup, false);
+    }
+
+    static StartResult startEntities(Request request, java.util.function.Function<String, Instrument> instrumentLookup, boolean sharedParts) {
         EntityMusicProvider.requireThread();
         if (BSInstruments.getInstance() == null || !BSInstruments.getInstance().isEnabled()) return rejected(Rejection.PROVIDER_UNAVAILABLE);
         if (!request.owner().isEnabled()) return rejected(Rejection.OWNER_DISABLED);
@@ -35,6 +39,7 @@ public class SongPlayer {
         Song song = AllSongs.getSongByName(request.songId());
         if (song == null) return rejected(Rejection.UNKNOWN_SONG);
         Map<LivingEntity, Instrument> actors = new java.util.LinkedHashMap<>();
+        Map<UUID,Integer> assignedLayers = new HashMap<>();
         Set<UUID> seen = new HashSet<>();
         UUID world = null;
         for (Performer performer : request.performers()) {
@@ -48,6 +53,7 @@ public class SongPlayer {
             Instrument instrument = instrumentLookup.apply(performer.instrumentId());
             if (instrument == null) return rejected(Rejection.UNKNOWN_INSTRUMENT);
             actors.put(entity, instrument);
+            assignedLayers.put(entity.getUniqueId(), performer.layer());
         }
         Performance performance = new Performance(song, Bukkit.getCurrentTick() + 1);
         performance.owner = request.owner();
@@ -56,8 +62,12 @@ public class SongPlayer {
         performance.radius = request.radius();
         performance.volume = request.volume();
         for (var entry : actors.entrySet()) {
-            int layer = performance.nextAvailableLayer(entry.getKey().getUniqueId(), entry.getValue());
-            if (layer < 0 || !performance.isLayerAvailable(layer)) return rejected(Rejection.NO_DISTINCT_LAYER);
+            int explicit = assignedLayers.get(entry.getKey().getUniqueId());
+            if (explicit >= song.layerCount()) return rejected(Rejection.NO_DISTINCT_LAYER);
+            int layer = explicit >= 0 ? explicit : performance.nextAvailableLayer(entry.getKey().getUniqueId(), entry.getValue());
+            if (explicit >= 0 && SongLayerAssignment.score(song.layer(layer), entry.getValue(), 0, song.durationTicks()) < 0)
+                return rejected(Rejection.NO_DISTINCT_LAYER);
+            if (layer < 0 || (!(sharedParts && explicit >= 0) && !performance.isLayerAvailable(layer))) return rejected(Rejection.NO_DISTINCT_LAYER);
             performance.add(new Participant(entry.getKey(), entry.getValue(), song, layer));
         }
         performance.setTask(Bukkit.getScheduler().runTaskTimer(BSInstruments.getInstance(), performance, 0L, 1L));
@@ -83,11 +93,37 @@ public class SongPlayer {
     }
 
     public static boolean tryStart(Player player, Instrument instrument) {
+        if (tryJoinNearbyEntities(player, instrument)) return true;
         Song song = AllSongs.getSongFromItem(player.getInventory().getItemInMainHand());
         if (song == null) return false;
         if (DirectorMode.tryStartDirectorSession(player, instrument, song)) return true;
 
         return tryStart(player, instrument, song);
+    }
+
+    /** A nearby town performance owns the clock; no sheet is needed to join it. */
+    static boolean tryJoinNearbyEntities(Player player, Instrument instrument) {
+        EntityMusicProvider.requireThread();
+        Participant active = ACTIVE_PLAYERS.get(player.getUniqueId());
+        // Repeated clicks belong to the accepted clock. Do not scan every song part again
+        // or jump to a newly closer concert while this performance remains valid.
+        if (active != null && active.performance.owner != null && active.performance.ended == null
+                && active.performance.owner.isEnabled() && active.isValid()) {
+            active.setInstrument(instrument);
+            if (active.layer < 0) { active.performance.remove(active); return false; }
+            return true;
+        }
+        if (active != null && active.performance.owner != null) active.performance.remove(active);
+        Performance nearest = null;
+        double distance = SYNC_RADIUS_SQUARED;
+        for (Performance performance : ACTIVE_PERFORMANCES) {
+            if (performance.owner == null || performance.ended != null || !performance.owner.isEnabled()) continue;
+            double candidate = performance.nearestDistanceSquared(player);
+            if (candidate > distance || performance.bestLayerFor(instrument, -1, player.getUniqueId()) < 0) continue;
+            nearest = performance; distance = candidate;
+        }
+        if (nearest == null) return false;
+        return tryStart(player, instrument, nearest.song, false, false, nearest);
     }
 
     static boolean tryJoinDirectorPerformance(Player player, Instrument instrument, Song song, Player director) {
@@ -127,6 +163,7 @@ public class SongPlayer {
             if ((forcedPerformance == null || activeParticipant.performance() == forcedPerformance)
                     && activeParticipant.isValid() && activeParticipant.song() == song) {
                 activeParticipant.setInstrument(instrument);
+                if (activeParticipant.layer < 0) { activeParticipant.performance.remove(activeParticipant); return false; }
                 return true;
             }
 
@@ -135,13 +172,15 @@ public class SongPlayer {
 
         Performance performance = forcedPerformance != null ? forcedPerformance : findNearbyPerformance(player, song);
         if (performance == null && !createIfMissing) return false;
-        if (performance == null) {
-            performance = new Performance(song, Bukkit.getCurrentTick() + 1);
+        boolean newPerformance = performance == null;
+        if (newPerformance) performance = new Performance(song, Bukkit.getCurrentTick() + 1);
+        int layer = performance.nextAvailableLayer(player, instrument);
+        // Reject before reserving a player or scheduling an empty, silent performance.
+        if (layer < 0) return false;
+        if (newPerformance) {
             ACTIVE_PERFORMANCES.add(performance);
             performance.setTask(Bukkit.getScheduler().runTaskTimer(BSInstruments.getInstance(), performance, 0L, 1L));
         }
-
-        int layer = performance.nextAvailableLayer(player, instrument);
         Participant participant = new Participant(player, instrument, song, layer, performance.nextSongTickForJoining(), requiresSheetMusic);
         performance.add(participant);
         ACTIVE_PLAYERS.put(playerId, participant);
@@ -168,7 +207,7 @@ public class SongPlayer {
         if (performance == null) {
             performance = findNearbyPerformance(player, song);
         }
-        if (performance == null) return 0;
+        if (performance == null || performance.owner != null) return 0;
 
         return performance.stopParticipants();
     }
@@ -291,7 +330,7 @@ public class SongPlayer {
             for (Participant remaining : List.copyOf(participants.values())) {
                 boolean shared = participants.values().stream().anyMatch(other -> other != remaining
                         && remaining.layer() >= 0 && other.layer() == remaining.layer());
-                if (shared) remaining.reassignLayerForInstrument();
+                if (shared && remaining.player != null) remaining.reassignLayerForInstrument();
             }
             if (participants.isEmpty()) finish();
         }
@@ -323,7 +362,7 @@ public class SongPlayer {
                     occupancy.merge(participant.layer(), 1, Integer::sum);
                     if (participant.layer() == layer) { owner = participant; users++; }
                 }
-                if (users != 1 || owner == null || owner.instrument.songLayerMatchScore(song.layer(layer)) >= match) continue;
+                if (users != 1 || owner == null || owner.player == null || owner.instrument.songLayerMatchScore(song.layer(layer)) >= match) continue;
                 occupancy.put(layer, Integer.MAX_VALUE);
                 int alternative = SongLayerAssignment.choose(song, owner.instrument, occupancy, -1, currentSongTick());
                 if (alternative < 0 || occupancy.getOrDefault(alternative, 0) != 0) continue;
@@ -359,10 +398,13 @@ public class SongPlayer {
         private double nearestDistanceSquared(Player player) {
             double nearestDistanceSquared = Double.MAX_VALUE;
             for (Participant participant : participants.values()) {
-                if (!participant.player().isOnline()) continue;
-                if (!participant.player().getWorld().equals(player.getWorld())) continue;
+                // Town proximity is measured from settlers, not from a chain of joining players.
+                if (owner != null && participant.player != null) continue;
+                if (participant.player != null && !participant.player.isOnline()) continue;
+                if (participant.player == null && (!participant.entity.isValid() || participant.entity.isDead())) continue;
+                if (!participant.entity.getWorld().equals(player.getWorld())) continue;
 
-                Location participantLocation = participant.player().getLocation();
+                Location participantLocation = participant.entity.getLocation();
                 double distanceSquared = participantLocation.distanceSquared(player.getLocation());
                 if (distanceSquared < nearestDistanceSquared) nearestDistanceSquared = distanceSquared;
             }
@@ -488,12 +530,13 @@ public class SongPlayer {
         private boolean isValid() {
             if (player == null) return entity.isValid() && !entity.isDead()
                     && entity.getWorld().getUID().equals(initialWorld);
-            if (!player.isOnline()) return false;
+            if (!player.isOnline() || player.isDead()) return false;
+            if (performance.owner != null && performance.nearestDistanceSquared(player) > SYNC_RADIUS_SQUARED) return false;
 
             Instrument currentInstrument = AllInstruments.getInstrumentFromItem(player.getInventory().getItemInOffHand());
             if (currentInstrument != null && currentInstrument != instrument) setInstrument(currentInstrument);
 
-            return currentInstrument != null
+            return currentInstrument != null && layer >= 0
                     && (!requiresSheetMusic || AllSongs.isSameSong(player.getInventory().getItemInMainHand(), song));
         }
 
@@ -513,6 +556,6 @@ public class SongPlayer {
     }
 
     private static Component songLayerActionBar(Song song, int layer) {
-        return Component.text("♪ " + song.title() + " · Layer " + (layer + 1) + " ♪", NamedTextColor.LIGHT_PURPLE);
+        return Component.text("♪ " + song.title() + " · Layer " + (layer + 1) + " ♪", NamedTextColor.AQUA);
     }
 }

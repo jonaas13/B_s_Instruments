@@ -53,7 +53,7 @@ public final class DirectorMode implements Listener {
         Inventory inventory = Bukkit.createInventory(
                 holder,
                 INVENTORY_SIZE,
-                Component.text("Director: " + trimTitle(song.title()), NamedTextColor.DARK_PURPLE)
+                Component.text("Director: " + trimTitle(song.title()), NamedTextColor.GOLD)
         );
         holder.setInventory(inventory);
         inventory.setItem(STOP_SLOT, button(Material.BARRIER, "Stop nearby song", NamedTextColor.RED, List.of(
@@ -232,7 +232,7 @@ public final class DirectorMode implements Listener {
 
     private static void sendInvite(Player director, Player target, Song song) {
         PENDING_INVITES.put(target.getUniqueId(), new PendingInvite(director.getUniqueId(), song, Bukkit.getCurrentTick() + INVITE_EXPIRY_TICKS));
-        target.sendMessage(Component.text(director.getName(), NamedTextColor.LIGHT_PURPLE)
+        target.sendMessage(Component.text(director.getName(), NamedTextColor.AQUA)
                 .append(Component.text(" invited you to play ", NamedTextColor.GRAY))
                 .append(Component.text(song.title(), NamedTextColor.WHITE))
                 .append(Component.text(". ", NamedTextColor.GRAY))
@@ -291,7 +291,7 @@ public final class DirectorMode implements Listener {
     private static void sendCountdown(Player director, DirectorSession session, int secondsRemaining) {
         Component message = Component.text(
                 "♪ " + session.song().title() + " starts in " + secondsRemaining + " ♪",
-                NamedTextColor.LIGHT_PURPLE
+                NamedTextColor.AQUA
         );
         director.sendActionBar(message);
         for (Player readyPlayer : session.readyPlayersInRange(director).keySet()) {

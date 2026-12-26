@@ -86,7 +86,7 @@ public class Song {
     public ItemStack getItem() {
         ItemStack item = new ItemStack(Material.PAPER);
         ItemMeta meta = item.getItemMeta();
-        meta.displayName(Component.text("Sheet Music: ", NamedTextColor.LIGHT_PURPLE)
+        meta.displayName(Component.text("Sheet Music: ", NamedTextColor.AQUA)
                 .append(Component.text(title, NamedTextColor.WHITE))
                 .decoration(TextDecoration.ITALIC, false));
         meta.lore(List.of(

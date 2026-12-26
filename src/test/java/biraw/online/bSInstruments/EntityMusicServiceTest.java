@@ -154,6 +154,62 @@ public class EntityMusicServiceTest {
         assertThrows(IllegalArgumentException.class,()->new Request(owner,UUID.randomUUID(),"npc_test",req.performers(),20,32,2));
         primary=false;assertThrows(IllegalStateException.class,()->service.start(req));assertTrue(tasks.isEmpty());
     }
+    private Player joiningPlayer(World w, int distance) {
+        UUID id = UUID.randomUUID();
+        return proxy(Player.class, (p,m,a) -> switch(m.getName()) {
+            case "getUniqueId" -> id;
+            case "getWorld" -> w;
+            case "getLocation" -> new Location(w,distance,70,0);
+            case "sendActionBar" -> null;
+            default -> identity(p,m,a); // Joining must not require or mutate any inventory.
+        });
+    }
+    @Test public void nearbyPlayerJoinsSettlerClockWithoutSheetOrExtraScheduler() throws Exception {
+        var result=service.start(request(owner,UUID.randomUUID(),entity(world),entity(world)));
+        Instrument piano=new Instrument("Piano",null,0,null,"block.note_block.harp");
+        advance(2);
+        Player player=joiningPlayer(world,24);
+        assertTrue(SongPlayer.tryJoinNearbyEntities(player,piano));
+        assertEquals(1,tasks.size());
+        Map<?,?> active=(Map<?,?>)field(SongPlayer.class,"ACTIVE_PLAYERS").get(null);
+        Object participant=active.get(player.getUniqueId());
+        assertSame(result.handle(),field(participant.getClass(),"performance").get(participant));
+        assertEquals(1,field(participant.getClass(),"lastSongTick").get(participant));
+        assertEquals(false,field(participant.getClass(),"requiresSheetMusic").get(participant));
+        assertEquals(0,SongPlayer.stopNearbyPerformance(player,AllSongs.getSongByName("npc_test")));
+        assertTrue(result.handle().active());
+        assertTrue(SongPlayer.stop(player));assertTrue(result.handle().active());
+        advance(8);assertEquals(EndReason.COMPLETED,result.handle().endReason());
+    }
+    @Test public void distantAndCrossWorldPlayersCannotJoinOrExtendTownRadius() {
+        var result=service.start(request(owner,UUID.randomUUID(),entity(world)));
+        Instrument piano=new Instrument("Piano",null,0,null,"block.note_block.harp");
+        assertTrue(SongPlayer.tryJoinNearbyEntities(joiningPlayer(world,24),piano));
+        assertFalse(SongPlayer.tryJoinNearbyEntities(joiningPlayer(world,25),piano));
+        assertFalse(SongPlayer.tryJoinNearbyEntities(joiningPlayer(world(),0),piano));
+        assertEquals(1,tasks.size());result.handle().stop();
+    }
+    @Test public void explicitPartsRejectDuplicatesAndOutOfRangeWithoutReservingActors() {
+        LivingEntity a=entity(world),b=entity(world);
+        for(int bad : new int[]{0,2}) {
+            var request=new Request(owner,UUID.randomUUID(),"npc_test",List.of(
+                new Performer(a.getUniqueId(),"piano",0),new Performer(b.getUniqueId(),"piano",bad)),80,32,.5f);
+            assertEquals(Rejection.NO_DISTINCT_LAYER,service.start(request).rejection());
+        }
+        assertTrue(tasks.isEmpty());
+        assertTrue(service.start(new Request(owner,UUID.randomUUID(),"npc_test",List.of(
+            new Performer(a.getUniqueId(),"piano",1),new Performer(b.getUniqueId(),"piano",0)),80,32,.5f)).accepted());
+    }
+    @Test public void explicitEnsembleCanDoublePartsWithoutChangingNormalAdmission() {
+        var a=entity(world);var b=entity(world);var c=entity(world);
+        var request=new Request(owner,UUID.randomUUID(),"npc_test",List.of(
+            new Performer(a.getUniqueId(),"piano",0),new Performer(b.getUniqueId(),"piano",1),
+            new Performer(c.getUniqueId(),"piano",0)),80,32,.25f);
+        assertEquals(Rejection.NO_DISTINCT_LAYER,service.start(request).rejection());
+        assertTrue(service.startEnsemble(request).accepted());
+        assertEquals(1,tasks.size());
+        assertEquals(Rejection.ENTITY_BUSY,service.start(request(other,UUID.randomUUID(),a)).rejection());
+    }
     private void replace(Class<?> type,String name,Object value)throws Exception {Field f=field(type,name);original.put(f,f.get(null));f.set(null,value);}
     private static Field field(Class<?> type,String name)throws Exception {Field f=type.getDeclaredField(name);f.setAccessible(true);return f;}
     @SuppressWarnings("unchecked") private static <T>T proxy(Class<T> type,InvocationHandler handler){return (T)Proxy.newProxyInstance(type.getClassLoader(),new Class<?>[]{type},handler);}

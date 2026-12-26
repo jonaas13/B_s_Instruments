@@ -109,6 +109,38 @@ public class PerformanceSyncTest {
         assertEquals(0,field(participant.getClass(),"layer").get(participant));
     }
 
+    @Test public void incompatibleInstrumentCannotReserveASilentParticipant() throws Exception {
+        Song song=new Song("Melody",List.of(new Song.SongLayer("Piano","piano",
+                List.of(new Song.SongNoteEvent(0,66,96)))),200);
+        Object performance=performance(song,40);
+        Instrument piano=new Instrument("Piano",null,0,null,"block.note_block.harp");
+        Player resident=player(), joining=player();
+        add(performance,resident,piano,song);
+        assertFalse(startOn(performance,joining,new Instrument("Snare Drum",null,0,null,"block.note_block.snare"),song));
+        assertFalse(activePlayers().containsKey(joining.getUniqueId()));
+        assertEquals(1,((Map<?,?>)field(performance.getClass(),"participants").get(performance)).size());
+    }
+
+    @Test public void unplayableSoloDoesNotCreateAnEmptyPerformance() throws Exception {
+        Song song=new Song("Melody",List.of(new Song.SongLayer("Piano","piano",
+                List.of(new Song.SongNoteEvent(0,66,96)))),200);
+        Player player=player();
+        Class<?> type=Class.forName("biraw.online.bSInstruments.SongPlayer$Performance");
+        Method start=SongPlayer.class.getDeclaredMethod("tryStart",Player.class,Instrument.class,Song.class,
+                boolean.class,boolean.class,type);
+        start.setAccessible(true);
+        assertEquals(false,start.invoke(null,player,new Instrument("Snare Drum",null,0,null,"block.note_block.snare"),song,false,true,null));
+        assertTrue(activePlayers().isEmpty());
+        assertTrue(((Set<?>)field(SongPlayer.class,"ACTIVE_PERFORMANCES").get(null)).isEmpty());
+    }
+
+    private boolean startOn(Object performance,Player player,Instrument instrument,Song song) throws Exception {
+        Method start=SongPlayer.class.getDeclaredMethod("tryStart",Player.class,Instrument.class,Song.class,
+                boolean.class,boolean.class,performance.getClass());
+        start.setAccessible(true);
+        return (Boolean)start.invoke(null,player,instrument,song,false,false,performance);
+    }
+
     private Object performance(Song song, int start) throws Exception {
         Class<?> type = Class.forName("biraw.online.bSInstruments.SongPlayer$Performance");
         var constructor = type.getDeclaredConstructor(Song.class, int.class); constructor.setAccessible(true);
@@ -146,6 +178,7 @@ public class PerformanceSyncTest {
         return proxy(Player.class, (p,m,a) -> switch(m.getName()) {
             case "getUniqueId" -> id;
             case "isOnline" -> true;
+            case "isDead" -> false;
             case "getInventory" -> inventory;
             case "sendActionBar" -> null;
             default -> throw new AssertionError(m.getName());

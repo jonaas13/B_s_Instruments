@@ -59,7 +59,7 @@ public class Instrument implements Listener {
     private static final List<Note.Tone> NATURAL_NOTES = List.of(Note.Tone.G, Note.Tone.A, Note.Tone.B, Note.Tone.C, Note.Tone.D, Note.Tone.E, Note.Tone.F);
     private static final List<Note.Tone> SHARP_NOTES = List.of(Note.Tone.F, Note.Tone.G, Note.Tone.A, Note.Tone.B, Note.Tone.C, Note.Tone.D, Note.Tone.E);
     private static final List<NamedTextColor> NATURAL_NOTE_COLORS = List.of(
-            NamedTextColor.LIGHT_PURPLE, // G
+            NamedTextColor.AQUA, // G
             NamedTextColor.RED,          // A
             NamedTextColor.GOLD,         // B
             NamedTextColor.YELLOW,       // C
@@ -69,7 +69,7 @@ public class Instrument implements Listener {
     );
     private static final List<NamedTextColor> SHARP_NOTE_COLORS = List.of(
             NamedTextColor.BLUE,         // F
-            NamedTextColor.LIGHT_PURPLE, // G
+            NamedTextColor.AQUA, // G
             NamedTextColor.RED,          // A
             NamedTextColor.GOLD,         // B
             NamedTextColor.YELLOW,       // C
@@ -112,11 +112,18 @@ public class Instrument implements Listener {
 
     }
 
-    // get the item of the instrument
+    // Instrument definitions are immutable; callers always receive an independent stack.
+    private ItemStack itemTemplate;
+
     public ItemStack getItem() {
+        if (itemTemplate == null) itemTemplate = createItem();
+        return itemTemplate.clone();
+    }
+
+    private ItemStack createItem() {
         ItemStack give = new ItemStack(item);
         ItemMeta meta = give.getItemMeta();
-        meta.displayName(Component.text(name, NamedTextColor.LIGHT_PURPLE).decoration(TextDecoration.ITALIC, false));
+        meta.displayName(Component.text(name, NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
         meta.lore(instrumentLore(octaveDescription()));
         meta.getPersistentDataContainer().set(
                 BSInstruments.getItemKey(),

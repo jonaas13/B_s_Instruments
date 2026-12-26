@@ -1,7 +1,7 @@
 name: MinearchyInstruments
 version: ${project.version}
 main: biraw.online.bSInstruments.BSInstruments
-api-version: '26.2'
+api-version: '26.3'
 
 commands:
   instrument:
