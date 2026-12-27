@@ -5,7 +5,6 @@ import io.papermc.paper.datacomponent.item.Consumable;
 import io.papermc.paper.datacomponent.item.FoodProperties;
 import io.papermc.paper.datacomponent.item.consumable.ItemUseAnimation;
 import io.papermc.paper.event.player.PlayerArmSwingEvent;
-import io.papermc.paper.event.player.PlayerStopUsingItemEvent;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -17,15 +16,8 @@ import org.bukkit.Particle;
 import org.bukkit.SoundCategory;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
-import org.bukkit.event.EventHandler;
-import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
-import org.bukkit.event.block.BlockBreakEvent;
-import org.bukkit.event.block.BlockDamageEvent;
-import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerAnimationEvent;
-import org.bukkit.event.player.PlayerItemConsumeEvent;
-import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
@@ -43,7 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
-public class Instrument implements Listener {
+public class Instrument {
     private static final float NOTE_VOLUME = 3.0f;
     private static final int UNKNOWN_CUSTOM_MODEL_DATA = 999;
     private static final int LEFT_CLICK_REPEAT_TICKS = 4;
@@ -93,7 +85,8 @@ public class Instrument implements Listener {
     final org.bukkit.Instrument instrument;
     final Material item;
     final String customSoundBase;
-    private final String itemKey;
+    final String itemKey;
+    final BattleMusic battleMusic;
     private final int customModelData;
 
     public Instrument(String name, org.bukkit.Instrument instrument, int octave, Material item) {
@@ -107,6 +100,7 @@ public class Instrument implements Listener {
         this.item = item;
         this.customSoundBase = customSoundBase;
         this.sname = name.replace(' ', '-').toLowerCase(Locale.ROOT);
+        this.battleMusic = BattleMusic.forName(sname);
         this.itemKey = "instrument_" + sname + "_" + octave;
         this.customModelData = getCustomModelData(sname);
 
@@ -141,6 +135,7 @@ public class Instrument implements Listener {
     private List<Component> instrumentLore(String description) {
         return List.of(
                 Component.text(description, NamedTextColor.GREEN).decoration(TextDecoration.ITALIC, false),
+                Component.text(battleMusic == null ? "No combat bonus" : battleMusic.description(), NamedTextColor.GOLD).decoration(TextDecoration.ITALIC, false),
                 Component.text("MinearchyInstruments", NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false)
         );
     }
@@ -155,10 +150,8 @@ public class Instrument implements Listener {
         };
     }
 
-    @EventHandler
-    private void playerPlayEvent(PlayerInteractEvent event) {
+    void playerPlayEvent(PlayerInteractEvent event) {
         if (event.getHand() != EquipmentSlot.HAND && event.getHand() != EquipmentSlot.OFF_HAND) return;
-        if (!isThisInstrument(event.getPlayer().getInventory().getItemInOffHand())) return;
 
         Player plr = event.getPlayer();
         if (!isInstrumentControlMode(plr)) {
@@ -183,10 +176,8 @@ public class Instrument implements Listener {
         }
     }
 
-    @EventHandler
-    private void playerLeftClickEvent(PlayerAnimationEvent event) {
+    void playerLeftClickEvent(PlayerAnimationEvent event) {
         Player plr = event.getPlayer();
-        if (!isThisInstrument(plr.getInventory().getItemInOffHand())) return;
         if (!isInstrumentControlMode(plr)) {
             SongPlayer.stop(plr);
             return;
@@ -201,12 +192,10 @@ public class Instrument implements Listener {
         playNote(plr, true);
     }
 
-    @EventHandler
-    private void playerAirLeftClickRefreshEvent(PlayerArmSwingEvent event) {
+    void playerAirLeftClickRefreshEvent(PlayerArmSwingEvent event) {
         if (event.getHand() != EquipmentSlot.HAND) return;
 
         Player plr = event.getPlayer();
-        if (!isThisInstrument(plr.getInventory().getItemInOffHand())) return;
         if (!isInstrumentControlMode(plr)) {
             SongPlayer.stop(plr);
             return;
@@ -246,6 +235,7 @@ public class Instrument implements Listener {
         }
 
         playForListeners(plr, note);
+        BSInstruments.recordInstrumentNote(plr, this);
     }
 
     SongPlaybackTuning createSongPlaybackTuning() {
@@ -269,15 +259,17 @@ public class Instrument implements Listener {
     void playSongNotes(Player player, List<Song.SongNoteEvent> events, SongPlaybackTuning tuning) {
         List<SoundNote> sounds = songSoundsForPlayback(events, tuning);
         if (sounds.isEmpty()) return;
+        BSInstruments.recordInstrumentNote(player, this);
         showNoteParticle(player, Math.floorMod(sounds.getFirst().noteId(), 24));
 
         warnIfMuted(player, Bukkit.getCurrentTick());
-        List<Player> listeners = getSongListeners(player);
+        var origin = player.getLocation();
+        List<Player> listeners = getSongListeners(origin);
         if (listeners.isEmpty()) return;
 
         for (SoundNote sound : sounds) {
             for (Player listener : listeners) {
-                listener.playSound(player.getLocation(), sound.sound(), SoundCategory.RECORDS, sound.volume(), sound.pitch());
+                listener.playSound(origin, sound.sound(), SoundCategory.RECORDS, sound.volume(), sound.pitch());
             }
         }
     }
@@ -293,68 +285,6 @@ public class Instrument implements Listener {
                     || listener.getLocation().distanceSquared(origin) > radiusSquared) continue;
             for (SoundNote sound : sounds)
                 listener.playSound(origin, sound.sound(), SoundCategory.RECORDS, sound.volume() * volume, sound.pitch());
-        }
-    }
-
-    @EventHandler
-    private void playerDamageBlockEvent(BlockDamageEvent event) {
-        if (isThisInstrument(event.getPlayer().getInventory().getItemInOffHand())) {
-            if (!isInstrumentControlMode(event.getPlayer())) {
-                SongPlayer.stop(event.getPlayer());
-                return;
-            }
-            event.setCancelled(true);
-            resetBlockDamage(event.getPlayer(), event.getBlock());
-        }
-    }
-
-    @EventHandler
-    private void playerBreakBlockEvent(BlockBreakEvent event) {
-        if (isThisInstrument(event.getPlayer().getInventory().getItemInOffHand())) {
-            if (!isInstrumentControlMode(event.getPlayer())) {
-                SongPlayer.stop(event.getPlayer());
-                return;
-            }
-            event.setCancelled(true);
-            resetBlockDamage(event.getPlayer(), event.getBlock());
-        }
-    }
-
-    @EventHandler
-    private void playerInteractEntityEvent(PlayerInteractEntityEvent event) {
-        if (isThisInstrument(event.getPlayer().getInventory().getItemInOffHand())) {
-            if (!isInstrumentControlMode(event.getPlayer())) {
-                SongPlayer.stop(event.getPlayer());
-                return;
-            }
-            event.setCancelled(true);
-        }
-    }
-
-    @EventHandler
-    private void playerDamageEntityEvent(EntityDamageByEntityEvent event) {
-        if (event.getDamager() instanceof Player player
-                && isThisInstrument(player.getInventory().getItemInOffHand())) {
-            if (!isInstrumentControlMode(player)) {
-                SongPlayer.stop(player);
-                return;
-            }
-            event.setCancelled(true);
-        }
-    }
-
-    @EventHandler
-    private void playerConsumeEvent(PlayerItemConsumeEvent event) {
-        if (!isThisInstrument(event.getItem())) return;
-
-        event.setCancelled(true);
-    }
-
-    @EventHandler
-    private void playerStopUsingItemEvent(PlayerStopUsingItemEvent event) {
-        if (isThisInstrument(event.getItem())
-                && isThisInstrument(event.getPlayer().getInventory().getItemInOffHand())) {
-            stopRightClickRepeat(event.getPlayer());
         }
     }
 
@@ -380,7 +310,7 @@ public class Instrument implements Listener {
         return action == Action.RIGHT_CLICK_AIR || action == Action.RIGHT_CLICK_BLOCK;
     }
 
-    private boolean isInstrumentControlMode(Player player) {
+    boolean isInstrumentControlMode(Player player) {
         ItemStack mainHand = player.getInventory().getItemInMainHand();
         return mainHand.getType().isAir()
                 || AllSongs.getSongFromItem(mainHand) != null
@@ -492,7 +422,7 @@ public class Instrument implements Listener {
         return false;
     }
 
-    private void resetBlockDamage(Player player, org.bukkit.block.Block block) {
+    void resetBlockDamage(Player player, org.bukkit.block.Block block) {
         stopLeftAirRepeat(player);
         player.sendBlockDamage(block.getLocation(), 0.0f);
         Bukkit.getScheduler().runTask(BSInstruments.getInstance(), () -> {
@@ -528,7 +458,7 @@ public class Instrument implements Listener {
                 && player.getActiveItemHand() == EquipmentSlot.OFF_HAND;
     }
 
-    private void stopRightClickRepeat(Player player) {
+    void stopRightClickRepeat(Player player) {
         BukkitTask task = RIGHT_CLICK_TASKS.remove(player.getUniqueId());
         if (task != null) task.cancel();
     }
@@ -800,12 +730,12 @@ public class Instrument implements Listener {
     record SongPlaybackTuning(int soundOffset) {
     }
 
-    private List<Player> getSongListeners(Player player) {
+    private List<Player> getSongListeners(org.bukkit.Location origin) {
         List<Player> listeners = new ArrayList<>();
         for (Player listener : Bukkit.getOnlinePlayers()) {
             if (MuteManager.isMuted(listener)) continue;
-            if (!listener.getWorld().equals(player.getWorld())) continue;
-            if (listener.getLocation().distanceSquared(player.getLocation()) > BSInstruments.getSongHearingRadiusSquared())
+            if (!listener.getWorld().equals(origin.getWorld())) continue;
+            if (listener.getLocation().distanceSquared(origin) > BSInstruments.getSongHearingRadiusSquared())
                 continue;
             listeners.add(listener);
         }
@@ -837,14 +767,15 @@ public class Instrument implements Listener {
 
     private void playForListeners(Player player, Note note) {
         showNoteParticle(player, note.getId());
+        var origin = player.getLocation();
+        SoundNote sound = usesCustomOctaveSound() ? getManualSoundNote(note.getId()) : null;
         for (Player listener : Bukkit.getOnlinePlayers()) {
             if (MuteManager.isMuted(listener)) continue;
 
-            if (usesCustomOctaveSound()) {
-                SoundNote sound = getManualSoundNote(note.getId());
-                listener.playSound(player.getLocation(), sound.sound(), SoundCategory.RECORDS, NOTE_VOLUME, sound.pitch());
+            if (sound != null) {
+                listener.playSound(origin, sound.sound(), SoundCategory.RECORDS, NOTE_VOLUME, sound.pitch());
             } else {
-                listener.playNote(player.getLocation(), instrument, note);
+                listener.playNote(origin, instrument, note);
             }
         }
     }

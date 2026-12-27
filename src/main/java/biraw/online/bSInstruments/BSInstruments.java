@@ -8,6 +8,7 @@ import io.papermc.paper.datacomponent.item.consumable.ItemUseAnimation;
 import org.bukkit.NamespacedKey;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.event.Listener;
+import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.Locale;
@@ -30,6 +31,11 @@ public final class BSInstruments extends JavaPlugin {
     private static ItemUseAnimation instrumentUseAnimation;
     private static int directorStartCountdownSeconds;
     private CompletableFuture<Integer> songReload;
+    private final CombatBuffs combatBuffs = new CombatBuffs();
+
+    static void recordInstrumentNote(Player player, Instrument instrument) {
+        instance.combatBuffs.note(player, instrument);
+    }
 
     public static BSInstruments getInstance() {
         return instance;
@@ -96,9 +102,12 @@ public final class BSInstruments extends JavaPlugin {
                 new LootSpawning(),
                 new RegisterRecipes(),
                 new PlayerStateCleanup(),
+                combatBuffs,
                 new SongBookMenu(),
                 new DirectorMode()
         );
+
+        getServer().getScheduler().runTaskTimer(this, combatBuffs::refresh, 10L, 10L);
 
         EntityMusicProvider entityMusic = new EntityMusicProvider();
         getServer().getServicesManager().register(biraw.online.bSInstruments.api.EntityMusicService.class,
@@ -113,6 +122,7 @@ public final class BSInstruments extends JavaPlugin {
         getServer().getServicesManager().unregisterAll(this);
         SongPlayer.stopAll();
         DirectorMode.clearAll();
+        combatBuffs.clear();
         Instrument.clearAllPlayerState();
         MuteManager.clearAll();
         BSRecipe.unregisterAll();
@@ -158,6 +168,7 @@ public final class BSInstruments extends JavaPlugin {
     }
 
     private void loadSettings() {
+        combatBuffs.configure(getConfig());
         songPitchOffsetSemitones = getConfig().getInt("song-pitch-offset-semitones", 0);
         mergeOverlappingFluteNotes = getConfig().getBoolean("song-merge-overlapping-flute-notes", false);
         foldOutOfRangeSongNotes = "octave".equalsIgnoreCase(getConfig().getString("song-out-of-range-notes", "skip"));

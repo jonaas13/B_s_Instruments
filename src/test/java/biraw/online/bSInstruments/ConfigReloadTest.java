@@ -32,6 +32,8 @@ public class ConfigReloadTest {
         var file = temporary.newFile("config.yml").toPath();
         Files.writeString(file, "song-pitch-offset-semitones: 0\n");
         BSInstruments plugin = plugin(file.toFile());
+        CombatBuffs buffs = new CombatBuffs();
+        field(BSInstruments.class, "combatBuffs").set(plugin, buffs);
         assertEquals(0, plugin.getConfig().getInt("song-pitch-offset-semitones")); // Cache the old disk config.
         Files.writeString(file, """
                 song-pitch-offset-semitones: 3
@@ -40,10 +42,13 @@ public class ConfigReloadTest {
                 register-song-recipes: false
                 instrument-use-animation: BOW
                 director-start-countdown-seconds: 7
+                combat-buffs:
+                  radius-blocks: 8
                 """);
         var first = plugin.reloadSongs();
         int appliedPitch = BSInstruments.getSongPitchOffsetSemitones();
         assertEquals(3, appliedPitch);
+        assertFalse(buffs.reaches(100, true));
         assertFalse(BSInstruments.shouldMergeOverlappingFluteNotes());
         assertFalse(BSInstruments.shouldFoldOutOfRangeSongNotes());
         assertEquals(InstrumentSampleLayout.RP_26_3, BSInstruments.getInstrumentSampleLayout());
@@ -62,6 +67,7 @@ public class ConfigReloadTest {
         assertEquals(InstrumentSampleLayout.STANDARD, BSInstruments.getInstrumentSampleLayout());
         assertTrue(BSInstruments.shouldAddSongPercussion());
         assertEquals(2, jobs);
+        assertTrue(buffs.reaches(100, true));
         assertTrue(BSInstruments.shouldMergeOverlappingFluteNotes());
         assertTrue(BSInstruments.shouldFoldOutOfRangeSongNotes());
     }

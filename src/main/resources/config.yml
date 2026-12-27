@@ -33,3 +33,17 @@ instrument-use-animation: TOOT_HORN
 # Uses audible note attacks and the file's meter; SMPTE files get no guessed beat.
 # Disable for the original arrangement. Takes effect after /instrument reload.
 song-add-percussion: true
+
+# Each player contributes their current instrument once. Bonuses stack per stat.
+# Guitar +1 damage, Snare Drum +6% attack speed, Flute +4% movement speed,
+# Bell +2 armor, Iron Xylophone +2 toughness, Bass Drum +10% knockback resistance.
+# Other instruments split a level between two stats. See instrument lore for values.
+# Short rests count for two seconds while holding the instrument. Mute only affects audio.
+# Reload with /instrument reload.
+combat-buffs:
+  enabled: true
+  radius-blocks: 16.0
+  max-level: 3 # 1-5 full levels per stat
+  # Use the main scoreboard. Unteamed players buff other unteamed players.
+  # Set false to include everyone nearby, including opposing teams.
+  same-team-only: true

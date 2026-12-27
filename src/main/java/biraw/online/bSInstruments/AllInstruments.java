@@ -41,6 +41,7 @@ public final class AllInstruments {
     private static final List<Instrument> ALL_INSTRUMENTS;
     private static final Map<String, Instrument> INSTRUMENTS_BY_NAME;
     private static final List<String> INSTRUMENT_NAMES;
+    private static final Map<String, Instrument> BY_ITEM_KEY = new HashMap<>();
 
     static {
         List<Instrument> instruments = new ArrayList<>();
@@ -57,6 +58,7 @@ public final class AllInstruments {
                         definition.customSoundBase()
                 );
                 instruments.add(instrument);
+                BY_ITEM_KEY.put(instrument.itemKey, instrument);
                 String lookupName = getLookupName(instrument);
                 instrumentsByName.put(lookupName, instrument);
                 instrumentNames.add(lookupName);
@@ -95,16 +97,15 @@ public final class AllInstruments {
     }
 
     public static Instrument getInstrumentFromItem(org.bukkit.inventory.ItemStack itemStack) {
-        for (Instrument instrument : ALL_INSTRUMENTS) {
-            if (instrument.isThisInstrument(itemStack)) return instrument;
-        }
-        return null;
+        if (itemStack == null || itemStack.getType() != Material.STICK) return null;
+        String id = itemStack.getPersistentDataContainer().get(BSInstruments.getItemKey(),
+                org.bukkit.persistence.PersistentDataType.STRING);
+        Instrument instrument = BY_ITEM_KEY.get(id);
+        return instrument != null && instrument.isThisInstrument(itemStack) ? instrument : null;
     }
 
     static void registerListeners(PluginManager pluginManager, BSInstruments plugin) {
-        for (Instrument instrument : ALL_INSTRUMENTS) {
-            pluginManager.registerEvents(instrument, plugin);
-        }
+        pluginManager.registerEvents(new InstrumentListener(), plugin);
     }
 
     private static String getLookupName(Instrument instrument) {

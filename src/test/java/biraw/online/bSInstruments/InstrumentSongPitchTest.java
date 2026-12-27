@@ -155,7 +155,7 @@ public class InstrumentSongPitchTest {
         }
     }
 
-    private static List<Instrument> createInstruments() {
+    static List<Instrument> createInstruments() {
         List<Instrument> instruments = new ArrayList<>();
         for (String[] definition : INSTRUMENT_SOUNDS) {
             for (int octave = -2; octave <= 2; octave++) {
